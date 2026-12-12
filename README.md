@@ -6,7 +6,7 @@ updates. The public repo holds no secrets.
 
 ## The setup command
 
-Open https://farishijazi.com/crowd-fleet/ on the PC: it validates the name and number and copies the
+Open https://fhijazi.com/crowd-fleet/ on the PC: it validates the name and number and copies the
 command below with them filled in. On the target Windows 10/11 PC, in an **elevated** PowerShell (Run as administrator) — the owner's
 consent for this PC:
 
