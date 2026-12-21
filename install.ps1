@@ -80,6 +80,16 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     if ($null -eq $code -or $code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $code)." }
     return $output
 }
+function Invoke-NativeInput([string]$Exe, [string]$Arguments, [string]$Text) {
+    # PowerShell 5.1 pipes CRLF into native programs; wg and AnyDesk need the exact bytes.
+    $info = New-Object Diagnostics.ProcessStartInfo $Exe, $Arguments
+    $info.UseShellExecute = $false; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $process.StandardInput.Write($Text + "`n"); $process.StandardInput.Close()
+    $output = $process.StandardOutput.ReadToEnd(); $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
+    return $output.Trim()
+}
 function Protect-FleetPath([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
     $acl.SetAccessRuleProtection($true, $false)
@@ -219,8 +229,7 @@ function Get-WireGuardTool {
 function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     Assert-LocalDeviceArgs $Name $Octet
     $privateKey = (Invoke-Native $Wg @('genkey') | Out-String).Trim()
-    $publicKey = ($privateKey | & $Wg pubkey 2>$null | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw "WireGuard public-key derivation failed (exit $LASTEXITCODE)." }
+    $publicKey = Invoke-NativeInput $Wg 'pubkey' $privateKey
     $device = [ordered]@{v = 1; id = $null; name = $Name; tunnel_ip = "10.222.0.$Octet"; wg_private_key = $privateKey; wg_public_key = $publicKey; created = [DateTimeOffset]::UtcNow.ToString('o')}
     $bytes = [Text.Encoding]::UTF8.GetBytes(($device | ConvertTo-Json -Compress))
     ConvertFrom-DeviceBytes $bytes | Out-Null
@@ -342,7 +351,7 @@ function Install-AnyDesk([string]$Password) {
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
-    $Password | & $exe --set-password | Out-Null
+    Invoke-NativeInput $exe '--set-password' $Password | Out-Null
     $script:anydeskId = ''
     [void](Wait-Until { $script:anydeskId = ((& $exe --get-id | Out-String).Trim()); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
     return $script:anydeskId

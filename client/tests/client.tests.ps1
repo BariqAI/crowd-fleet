@@ -106,11 +106,16 @@ try {
         if ($Exe -ne 'wg-stub' -or $Arguments[0] -ne 'genkey') { throw 'Unexpected wg invocation.' }
         return $private
     }
-    function wg-stub { param($Operation) $null = @($input); if ($Operation -ne 'pubkey') { throw 'Unexpected wg operation.' }; $global:LASTEXITCODE = 0; return $pub }
+    $nativeInput = (Get-Item function:Invoke-NativeInput).ScriptBlock
+    function Invoke-NativeInput([string]$Exe, [string]$Arguments, [string]$Text) {
+        if ($Exe -ne 'wg-stub' -or $Arguments -ne 'pubkey' -or $Text -cne $private) { throw 'Unexpected wg pubkey invocation.' }
+        return $pub
+    }
     function Get-WireGuardTool { return 'wg-stub' }
     $localSaved = Join-Path $temp 'local-device.json'
     $local = Resolve-Device -Name 'family-pc' -Octet 149 -Saved $localSaved
     Set-Item function:Invoke-Native $native
+    Set-Item function:Invoke-NativeInput $nativeInput
     $protect = (Get-Item function:Protect-FleetPath).ScriptBlock
     $script:protected = @()
     function Protect-FleetPath([string]$Path) {
@@ -168,6 +173,7 @@ try {
     $steps = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-AgentStep'}, $true))
     Assert-Check ($steps.Count -eq 7) 'agent has exactly seven independent steps'
     if (-not $IsWindows) {
+        Assert-Check ((Invoke-NativeInput '/bin/od' '-c' 'k=') -match 'k   =  \\n' -and (Invoke-NativeInput '/bin/od' '-c' 'k=') -notmatch '\\r') 'stdin to native programs is the exact text plus LF, no CR'
         $shell = (Get-Process -Id $PID).Path
         $pasted = "& ([scriptblock]::Create([IO.File]::ReadAllText('$installer'))) -Name test-pc -Octet 101; 'WINDOW-STILL-OPEN'"
         $output = (& $shell -NoProfile -Command $pasted 2>&1 | Out-String)
