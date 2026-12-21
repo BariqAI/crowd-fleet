@@ -6,7 +6,7 @@ updates. The public repo holds no secrets.
 
 ## The setup command
 
-Open https://fhijazi.com/crowd-fleet/ on the PC: it validates the name and number and copies the
+Open https://fhijazi.com/fleet/ on the PC: it validates the name and number and copies the
 command below with them filled in. On the target Windows 10/11 PC, in an **elevated** PowerShell (Run as administrator) — the owner's
 consent for this PC:
 
@@ -24,14 +24,21 @@ One UAC prompt, then fully unattended. It installs, idempotently:
    their DNS).
 3. **Remote Desktop** (Pro editions; Home is skipped with a notice) with NLA, firewall-restricted to the
    hub.
-4. **Docker Desktop** when the edition supports it; a Docker failure never fails the install.
-5. **Firewall stays ON** — two new rules admit TCP 22 and 3389 **only from `10.222.0.1`**; the broad
+4. **Virtualization + Docker Desktop** on every edition (Home too): WSL and Virtual Machine Platform turned on,
+   WSL updated, Docker Desktop (publisher-checked, license accepted, WSL2 backend), the signed-in user added
+   to `docker-users`. If virtualization is off in BIOS/UEFI it says so; that switch needs a person. Some of
+   this finishes only after a reboot, which the installer never does itself. Failures never fail the install.
+5. **RustDesk and AnyDesk** unattended, with one random per-PC password (kept in
+   `C:\ProgramData\CrowdFleet\remote-password.txt`, admins only). Both IDs and the password are printed at
+   the end. These are the second way in when WireGuard is down; they connect out through their own relays.
+6. **No sleep on AC power** (a sleeping PC is unreachable); battery settings are untouched.
+7. **Firewall stays ON** — two new rules admit TCP 22 and 3389 **only from `10.222.0.1`**; the broad
    OpenSSH rules are disabled. `-DisableUAC` / `-DisableFirewall` exist as explicit opt-outs and log
    loudly when used; neither is needed for remote access.
-6. **The agent** (`client/agent.ps1`) as a SYSTEM scheduled task: at startup (retrying for 30 min while
+8. **The agent** (`client/agent.ps1`) as a SYSTEM scheduled task: at startup (retrying for 30 min while
    Wi-Fi comes up) and hourly. It repairs the tunnel service, re-resolves the hub endpoint (WireGuard on
    Windows resolves it only at service start), restores the firewall rules, applies signed config
-   changes, and updates itself — each step only after the RSA signature over the exact bytes verifies,
+   changes, keeps the RustDesk/AnyDesk services running, and updates itself — each step only after the RSA signature over the exact bytes verifies,
    with failures quarantined on disk rather than applied.
 
 It then prints the `name:public_key:octet` entry (and copies it to the clipboard). Finish on ftower:

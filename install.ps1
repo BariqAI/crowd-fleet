@@ -14,7 +14,7 @@ function Assert-CrowdSignature([byte[]]$Data, [string]$SignatureB64, [string]$E,
         return $rsa.VerifyData($Data, [Convert]::FromBase64String($SignatureB64), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
     } catch { return $false } finally { $rsa.Dispose() }
 }
-function Get-DownloadBytes([string]$Url) {
+function New-CrowdWebClient([string]$Url) {
     if (([uri]$Url).Scheme -ne 'https') { throw 'Downloads require HTTPS.' }
     if (-not ('CrowdWebClient' -as [type])) {
         Add-Type @'
@@ -34,7 +34,10 @@ public class CrowdWebClient : WebClient {
 }
 '@ -IgnoreWarnings -WarningAction SilentlyContinue
     }
-    $client = New-Object CrowdWebClient
+    return New-Object CrowdWebClient
+}
+function Get-DownloadBytes([string]$Url) {
+    $client = New-CrowdWebClient $Url
     try { return ,$client.DownloadData($Url) } finally { $client.Dispose() }
 }
 function Get-SignedBytes([string]$Name, [string]$Base, [string]$Root) {
@@ -66,7 +69,7 @@ function ConvertFrom-FleetConfig([byte[]]$Bytes) {
         if ($key -isnot [string] -or $key -notmatch '\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?\z') { throw 'Invalid SSH authorized key.' }
     }
     foreach ($flag in @('rdp', 'docker')) { if ($c.features.$flag -isnot [bool]) { throw "Missing boolean feature: $flag." } }
-    if ($null -ne $c.features.rustdesk -and $c.features.rustdesk -isnot [bool]) { throw 'Invalid rustdesk feature.' }
+    foreach ($flag in @('rustdesk', 'anydesk')) { if ($null -ne $c.features.$flag -and $c.features.$flag -isnot [bool]) { throw "Invalid $flag feature." } }
     return $c
 }
 function Write-Utf8([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false))) }
@@ -238,6 +241,71 @@ function Write-InstallLog([string]$Message) {
     Write-Output $Message
     if ($script:logging) { Add-Content (Join-Path $root 'install.log') "$(Get-Date -Format o) $Message" -Encoding UTF8 }
 }
+function Get-DownloadFile([string]$Url, [string]$Path) {
+    $client = New-CrowdWebClient $Url
+    try { $client.DownloadFile($Url, $Path) } finally { $client.Dispose() }
+}
+function Assert-Publisher([string]$Path, [string]$Pattern) {
+    $signature = Get-AuthenticodeSignature $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch $Pattern) { throw "Unexpected publisher signature on $([IO.Path]::GetFileName($Path)): $($signature.Status) $($signature.SignerCertificate.Subject)" }
+}
+function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while (-not (& $Condition)) { if ((Get-Date) -gt $deadline) { return $false }; Start-Sleep -Seconds 2 }
+    return $true
+}
+function Get-RemotePassword([string]$Root, $Device) {
+    if ($Device.rustdesk_password) { return $Device.rustdesk_password }
+    $file = Join-Path $Root 'remote-password.txt'
+    if (Test-Path $file) { $saved = (Get-Content $file -Raw).Trim(); if ($saved) { return $saved } }
+    $alphabet = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    $bytes = New-Object byte[] 16
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $password = -join ($bytes | ForEach-Object { $alphabet[$_ % $alphabet.Length] })
+    Write-Utf8 $file ''; Protect-FleetPath $file; Write-Utf8 $file $password
+    return $password
+}
+function Get-ConsoleUser {
+    $user = (Get-CimInstance Win32_ComputerSystem).UserName
+    if ($user) { return $user }
+    return "$env:USERDOMAIN\$env:USERNAME"
+}
+function Enable-Virtualization {
+    $restart = $false
+    foreach ($feature in @('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform')) {
+        $state = Get-WindowsOptionalFeature -Online -FeatureName $feature
+        if ($state -and $state.State -ne 'Enabled') {
+            if ((Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart -WarningAction SilentlyContinue).RestartNeeded) { $restart = $true }
+        }
+    }
+    try { Invoke-Native wsl.exe @('--update', '--web-download') | Out-Null } catch { }
+    try { Invoke-Native wsl.exe @('--set-default-version', '2') | Out-Null } catch { }
+    $firmware = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent -or @(Get-CimInstance Win32_Processor | Where-Object { $_.VirtualizationFirmwareEnabled }).Count
+    $state = 'WSL2 and Virtual Machine Platform enabled'
+    if ($restart) { $state += '; REBOOT NEEDED to finish (no reboot performed)' }
+    if (-not $firmware) { $state += '; WARNING virtualization is OFF in BIOS/UEFI: turn on Intel VT-x / AMD SVM or Docker cannot start' }
+    return $state
+}
+function Install-Docker {
+    $dockerExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
+    $state = 'already installed'
+    if (-not (Test-Path $dockerExe)) {
+        $architecture = 'amd64'
+        if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $architecture = 'arm64' }
+        $setup = Join-Path $root 'docker-desktop-installer.exe'
+        try {
+            Get-DownloadFile "https://desktop.docker.com/win/main/$architecture/Docker%20Desktop%20Installer.exe" $setup
+            Assert-Publisher $setup 'O=Docker Inc'
+            $process = Start-Process $setup -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2', '--always-run-service') -Wait -PassThru
+            if ($process.ExitCode -notin @(0, 3010)) { throw "Docker Desktop installer failed (exit $($process.ExitCode))." }
+        } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force } }
+        if (-not (Test-Path $dockerExe)) { throw 'Docker executable missing after install.' }
+        $state = 'installed; starts when the user signs in'
+    }
+    $user = Get-ConsoleUser
+    try { Add-LocalGroupMember -Group 'docker-users' -Member $user -ErrorAction Stop } catch { if ($_.Exception.Message -notmatch 'already a member') { throw } }
+    return "$state; $user in docker-users"
+}
 function Install-RustDesk([string]$Password) {
     $exe = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
     if (-not (Test-Path $exe)) {
@@ -246,17 +314,38 @@ function Install-RustDesk([string]$Password) {
         if ($asset.Count -ne 1 -or $asset[0].browser_download_url -notlike 'https://github.com/rustdesk/rustdesk/releases/download/*') { throw 'Official RustDesk Windows release not found.' }
         $setup = Join-Path $root 'rustdesk-setup.exe'
         try {
-            [IO.File]::WriteAllBytes($setup, (Get-DownloadBytes $asset[0].browser_download_url))
-            Invoke-Native $setup @('--silent-install') | Out-Null
-        } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force } }
+            Get-DownloadFile $asset[0].browser_download_url $setup
+            Start-Process $setup -ArgumentList '--silent-install' | Out-Null
+            if (-not (Wait-Until { Test-Path $exe } 120)) { throw 'RustDesk installer did not create the expected executable.' }
+        } finally { if (Test-Path $setup) { Start-Sleep -Seconds 5; Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
     }
-    if (-not (Test-Path $exe)) { throw 'RustDesk installer did not create the expected executable.' }
-    if (-not (Get-Service RustDesk -ErrorAction SilentlyContinue)) { Invoke-Native $exe @('--install-service') | Out-Null }
+    if (-not (Wait-Until { Get-Service RustDesk -ErrorAction SilentlyContinue } 60)) { Invoke-Native $exe @('--install-service') | Out-Null }
     Set-Service RustDesk -StartupType Automatic
     Start-Service RustDesk
-    # The elevated CLI writes service configuration; user-profile TOML would miss pre-sign-in sessions.
-    # Service config: C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml
+    # The elevated CLI writes the service profile, which covers the sign-in screen too.
     Invoke-Native $exe @('--password', $Password) | Out-Null
+    $script:rustdeskId = ''
+    [void](Wait-Until { $script:rustdeskId = ((& $exe --get-id | Out-String).Trim()); $script:rustdeskId -match '\A[0-9 ]{6,}\z' } 60)
+    return $script:rustdeskId
+}
+function Install-AnyDesk([string]$Password) {
+    $directory = Join-Path ${env:ProgramFiles(x86)} 'AnyDesk'
+    if (-not ${env:ProgramFiles(x86)}) { $directory = Join-Path $env:ProgramFiles 'AnyDesk' }
+    $exe = Join-Path $directory 'AnyDesk.exe'
+    if (-not (Test-Path $exe)) {
+        $setup = Join-Path $root 'AnyDesk.exe'
+        try {
+            Get-DownloadFile 'https://download.anydesk.com/AnyDesk.exe' $setup
+            Assert-Publisher $setup 'O=(AnyDesk|philandro) Software GmbH'
+            $process = Start-Process $setup -ArgumentList @('--install', ('"' + $directory + '"'), '--start-with-win', '--silent', '--create-desktop-icon', '--update-auto') -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "AnyDesk installer failed (exit $($process.ExitCode))." }
+        } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
+        if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
+    }
+    $Password | & $exe --set-password | Out-Null
+    $script:anydeskId = ''
+    [void](Wait-Until { $script:anydeskId = ((& $exe --get-id | Out-String).Trim()); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
+    return $script:anydeskId
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
@@ -360,29 +449,23 @@ try {
         $rdpState = 'enabled with NLA, hub-only firewall rules'
     }
     Write-InstallLog "RDP: $rdpState"
+    $virtualState = 'skipped: -SkipDocker'
     $dockerState = 'skipped: feature disabled or -SkipDocker'
     if ($config.features.docker -and -not $SkipDocker) {
-        try {
-            $supported = $rdpSupported
-            if (-not $supported -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-                $wsl = Invoke-Native wsl.exe @('--list', '--verbose') | Out-String
-                $supported = $wsl.Replace([string][char]0, '') -match '(?m)\s2\s*$'
-            }
-            $dockerExe = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
-            if (Test-Path $dockerExe) { $dockerState = 'already installed' }
-            elseif (-not $supported) { $dockerState = 'skipped: requires supported edition or WSL2' }
-            else {
-                Invoke-Native winget.exe @('install', '--id', 'Docker.DockerDesktop', '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') | Out-Null
-                if (-not (Test-Path $dockerExe)) { throw 'Docker executable missing after install.' }
-                $dockerState = 'installed; not started'
-            }
-        } catch { $dockerState = "optional installation failed: $($_.Exception.Message)" }
+        try { $virtualState = Enable-Virtualization } catch { $virtualState = "WARNING failed: $($_.Exception.Message)" }
+        try { $dockerState = Install-Docker } catch { $dockerState = "WARNING failed: $($_.Exception.Message)" }
     }
+    Write-InstallLog "Virtualization: $virtualState"
     Write-InstallLog "Docker: $dockerState"
-    if ($config.features.rustdesk) {
-        if (-not $device.rustdesk_password) { Write-InstallLog 'WARNING RustDesk skipped: device file has no rustdesk_password.' }
-        else { try { Install-RustDesk $device.rustdesk_password } catch { Write-InstallLog "WARNING RustDesk failed: $($_.Exception.Message)" } }
-    }
+    $password = Get-RemotePassword $root $device
+    $rustdeskState = 'skipped: feature disabled'
+    if ($config.features.rustdesk) { try { $rustdeskState = "ID $(Install-RustDesk $password)" } catch { $rustdeskState = "WARNING failed: $($_.Exception.Message)" } }
+    $anydeskState = 'skipped: feature disabled'
+    if ($config.features.anydesk) { try { $anydeskState = "ID $(Install-AnyDesk $password)" } catch { $anydeskState = "WARNING failed: $($_.Exception.Message)" } }
+    Write-InstallLog "RustDesk: $rustdeskState"
+    Write-InstallLog "AnyDesk: $anydeskState"
+    # A sleeping PC cannot be reached; on battery Windows keeps its own settings.
+    foreach ($setting in @('standby-timeout-ac', 'hibernate-timeout-ac')) { try { Invoke-Native powercfg.exe @('/change', $setting, '0') | Out-Null } catch { Write-InstallLog "WARNING powercfg $setting failed." } }
     [IO.File]::WriteAllBytes((Join-Path $root 'config.json'), $configBytes)
     Write-Utf8 (Join-Path $root 'config.version') ([string]$config.version)
     $agent = Join-Path $root 'agent.ps1'
@@ -417,7 +500,7 @@ try {
         Write-InstallLog 'Firewall ON for Domain, Public and Private; access restricted to the hub.'
     }
     $tunnelIP = [regex]::Match($tunnel, '(?m)^Address = ([^/]+)/32').Groups[1].Value
-    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $agentReady)`nRDP: $rdpState`nDocker: $dockerState"
+    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $agentReady)`nRDP: $rdpState`nDocker: $dockerState`nRustDesk: $rustdeskState`nAnyDesk: $anydeskState`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
     if ($resolved.Generated) { Write-PeerInstructions $device }
     if (-not $agentReady) { $exitCode = 1 }
 } catch {

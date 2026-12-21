@@ -36,3 +36,66 @@ jobs:
           else
             echo "No signatures yet; signing happens on ftower. This job enforces once client/*.sig exists."
           fi
+
+  windows-install:
+    runs-on: windows-latest
+    needs: [client]
+    timeout-minutes: 45
+    env:
+      BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+    steps:
+      - name: Masked remote password (public logs)
+        shell: powershell
+        run: |
+          $pw = [guid]::NewGuid().ToString('N')
+          Write-Output "::add-mask::$pw"
+          New-Item C:\ProgramData\CrowdFleet -ItemType Directory -Force | Out-Null
+          [IO.File]::WriteAllText('C:\ProgramData\CrowdFleet\remote-password.txt', $pw)
+      - name: Install exactly as pasted from the setup page (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE
+      - name: Check the installed machine
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $failed = @()
+          function Check([bool]$ok, [string]$name) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:failed += $name } }
+          $log = Get-Content C:\ProgramData\CrowdFleet\install.log -Raw
+          $log
+          Check ($log -notmatch 'ERROR') 'install.log has no ERROR'
+          Check ((Get-Service sshd).Status -eq 'Running' -and (Get-Service sshd).StartType -eq 'Automatic') 'sshd running and automatic'
+          Check (Test-Path C:\ProgramData\ssh\administrators_authorized_keys) 'admin authorized keys written'
+          & "$env:WINDIR\System32\OpenSSH\sshd.exe" -t; Check ($LASTEXITCODE -eq 0) 'sshd config valid'
+          $tunnel = Get-Service 'WireGuardTunnel$crowd'
+          Check ($tunnel.Status -eq 'Running' -and $tunnel.StartType -eq 'Automatic') 'WireGuard tunnel service running and automatic'
+          Check ((sc.exe qfailure 'WireGuardTunnel$crowd' | Out-String) -match 'RESTART') 'tunnel restarts on failure'
+          foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
+          Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
+          $task = Get-ScheduledTask -TaskName CrowdFleet-Agent
+          Check ($task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
+          foreach ($name in 'RustDesk', 'AnyDesk') {
+            $svc = Get-Service $name -ErrorAction SilentlyContinue
+            Check ($svc -and $svc.Status -eq 'Running') "$name service running"
+            Check ($log -match "(?m)$name`: ID [0-9 ]{6,}") "$name ID printed"
+          }
+          Check ($log -match '(?m)Virtualization: WSL2') 'virtualization features enabled'
+          Check ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server').fDenyTSConnections -eq 0) 'RDP enabled'
+          "Docker line (Docker Desktop does not support Windows Server, so informational here):"
+          ($log -split "`n" | Select-String '^.*Docker:')
+          powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\CrowdFleet\agent.ps1 -Base $env:BASE
+          $agentLog = Get-Content C:\ProgramData\CrowdFleet\agent.log -Raw
+          $agentLog
+          Check ($agentLog -match 'OK 6 remote desktop services' -and $agentLog -match 'OK 7 status') 'agent run: remote services and status steps OK'
+          Check (Test-Path C:\ProgramData\CrowdFleet\status.json) 'agent wrote status.json'
+          if ($failed.Count) { throw "Failed: $($failed -join ', ')" }
+      - name: Rerun from a file (idempotent, exit code 0)
+        shell: powershell
+        run: |
+          (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE
+          if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
+          $log = Get-Content C:\ProgramData\CrowdFleet\install.log -Raw
+          if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
+          'PASS rerun clean'

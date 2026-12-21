@@ -166,7 +166,7 @@ try {
     $errors = $null; $tokens = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($agent, [ref]$tokens, [ref]$errors)
     $steps = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-AgentStep'}, $true))
-    Assert-Check ($steps.Count -eq 6) 'agent has exactly six independent steps'
+    Assert-Check ($steps.Count -eq 7) 'agent has exactly seven independent steps'
     if (-not $IsWindows) {
         $shell = (Get-Process -Id $PID).Path
         $pasted = "& ([scriptblock]::Create([IO.File]::ReadAllText('$installer'))) -Name test-pc -Octet 101; 'WINDOW-STILL-OPEN'"

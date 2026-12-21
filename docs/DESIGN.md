@@ -50,7 +50,7 @@ generates the device's keypair on ftower and hands the PC a single device file:
 `-Blob <base64url>` is an alternative to `-Id`: the same device file inline. It needs no host beyond the
 public repository and is the form to use until something serves `d/`.
 
-**The setup command** (built and copied by `index.html`, served at https://fhijazi.com/crowd-fleet/, which ftower's Traefik proxies to this repo's Pages site farishijazi.com/crowd-fleet/; homelab `provision/traefik/config/crowd-fleet.yml`).
+**The setup command** (built and copied by `index.html`, served at https://fhijazi.com/fleet/, which ftower's Traefik proxies to this repo's Pages site farishijazi.com/crowd-fleet/; homelab `provision/traefik/config/crowd-fleet.yml`).
 It is pasted, so it runs as a scriptblock: the installer never calls `exit` there, and when not elevated it
 opens an Administrator window that downloads and runs itself again with the same arguments. With `-Name <name> -Octet <n>` the PC generates its **own** keypair, writes its
 own `device.json`, and completes the whole install. Nothing is copied to the PC. The installer prints the
@@ -94,7 +94,7 @@ shipped to or stored on any PC.
   "hub_public_key": "VGp2gtvJ5fPcCTHwxbaxubuB8FetSbRbHSUbH9bihwg=",
   "hub_tunnel_ip": "10.222.0.1",
   "ssh_authorized_keys": ["ssh-ed25519 AAAA... comment"],
-  "features": {"rdp": true, "docker": true}
+  "features": {"rdp": true, "docker": true, "rustdesk": true, "anydesk": true}
 }
 ```
 Only data is ever fetched and applied. The one exception is the agent's own file, which is accepted only
