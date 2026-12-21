@@ -81,14 +81,16 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     return $output
 }
 function Invoke-NativeInput([string]$Exe, [string]$Arguments, [string]$Text) {
-    # PowerShell 5.1 pipes CRLF into native programs; wg and AnyDesk need the exact bytes.
-    $info = New-Object Diagnostics.ProcessStartInfo $Exe, $Arguments
-    $info.UseShellExecute = $false; $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.CreateNoWindow = $true
-    $process = [Diagnostics.Process]::Start($info)
-    $process.StandardInput.Write($Text + "`n"); $process.StandardInput.Close()
-    $output = $process.StandardOutput.ReadToEnd(); $process.WaitForExit()
-    if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
-    return $output.Trim()
+    # Exact bytes on stdin: Windows PowerShell pipes and .NET Framework process stdin can add a BOM or CR.
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('CrowdFleet-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    try {
+        $in = Join-Path $dir 'in'; $out = Join-Path $dir 'out'
+        [IO.File]::WriteAllBytes($in, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
+        $process = Start-Process $Exe -ArgumentList $Arguments -RedirectStandardInput $in -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
+        return ([IO.File]::ReadAllText($out)).Trim()
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Protect-FleetPath([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
