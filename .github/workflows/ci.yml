@@ -98,4 +98,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
           $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
+          $last = ($log -split "`n" | Select-String 'AnyDesk: ' | Select-Object -Last 1).Line
+          $last
+          if ($last -notmatch 'AnyDesk: ID [0-9]{6,}') { throw 'rerun lost the AnyDesk ID' }
           'PASS rerun clean'

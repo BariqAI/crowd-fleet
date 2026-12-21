@@ -361,10 +361,11 @@ function Install-AnyDesk([string]$Password) {
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
-    Invoke-Program $exe @('--set-password') $Password | Out-Null
+    $note = ''
+    try { Invoke-Program $exe @('--set-password') $Password | Out-Null } catch { $note = " (WARNING password not set: $($_.Exception.Message))" }
     $script:anydeskId = ''
     [void](Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
-    return $script:anydeskId
+    return $script:anydeskId + $note
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
