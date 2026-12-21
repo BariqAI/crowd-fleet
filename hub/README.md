@@ -58,7 +58,7 @@ ssh -J debian@84.13.147.220 <windows-user>@10.222.0.<octet> hostname
 
 ### (b) The setup page — nothing to carry
 
-On the PC open https://fhijazi.com/crowd-fleet/, fill in name and number, copy, and paste into an
+On the PC open https://fhijazi.com/fleet/, fill in name and number, copy, and paste into an
 elevated PowerShell. The copied line (Chocolatey's format, so it works on stock Windows PowerShell 5.1):
 
 ```powershell

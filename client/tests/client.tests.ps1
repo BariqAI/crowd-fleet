@@ -106,11 +106,16 @@ try {
         if ($Exe -ne 'wg-stub' -or $Arguments[0] -ne 'genkey') { throw 'Unexpected wg invocation.' }
         return $private
     }
-    function wg-stub { param($Operation) $null = @($input); if ($Operation -ne 'pubkey') { throw 'Unexpected wg operation.' }; $global:LASTEXITCODE = 0; return $pub }
+    $program = (Get-Item function:Invoke-Program).ScriptBlock
+    function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
+        if ($Exe -ne 'wg-stub' -or "$Arguments" -ne 'pubkey' -or $Text -cne $private) { throw 'Unexpected wg pubkey invocation.' }
+        return $pub
+    }
     function Get-WireGuardTool { return 'wg-stub' }
     $localSaved = Join-Path $temp 'local-device.json'
     $local = Resolve-Device -Name 'family-pc' -Octet 149 -Saved $localSaved
     Set-Item function:Invoke-Native $native
+    Set-Item function:Invoke-Program $program
     $protect = (Get-Item function:Protect-FleetPath).ScriptBlock
     $script:protected = @()
     function Protect-FleetPath([string]$Path) {
@@ -166,8 +171,12 @@ try {
     $errors = $null; $tokens = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($agent, [ref]$tokens, [ref]$errors)
     $steps = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-AgentStep'}, $true))
-    Assert-Check ($steps.Count -eq 6) 'agent has exactly six independent steps'
+    Assert-Check ($steps.Count -eq 7) 'agent has exactly seven independent steps'
     if (-not $IsWindows) {
+        $od = Invoke-Program '/bin/od' @('-c') 'k='
+        Assert-Check ($od -match 'k   =  \\n' -and $od -notmatch '\\r') 'stdin to programs is the exact text plus LF, no CR'
+        Assert-Check ((Invoke-Program '/bin/echo' @('two words', 'x')) -ceq 'two words x') 'program arguments with spaces stay one argument'
+        Assert-Throws { Invoke-Program '/bin/false' @() } 'program exit code is checked'
         $shell = (Get-Process -Id $PID).Path
         $pasted = "& ([scriptblock]::Create([IO.File]::ReadAllText('$installer'))) -Name test-pc -Octet 101; 'WINDOW-STILL-OPEN'"
         $output = (& $shell -NoProfile -Command $pasted 2>&1 | Out-String)

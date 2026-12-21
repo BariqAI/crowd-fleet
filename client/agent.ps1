@@ -62,7 +62,7 @@ function ConvertFrom-FleetConfig([byte[]]$Bytes) {
         if ($key -isnot [string] -or $key -notmatch '\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?\z') { throw 'Invalid SSH authorized key.' }
     }
     foreach ($flag in @('rdp', 'docker')) { if ($c.features.$flag -isnot [bool]) { throw "Missing boolean feature: $flag." } }
-    if ($null -ne $c.features.rustdesk -and $c.features.rustdesk -isnot [bool]) { throw 'Invalid rustdesk feature.' }
+    foreach ($flag in @('rustdesk', 'anydesk')) { if ($null -ne $c.features.$flag -and $c.features.$flag -isnot [bool]) { throw "Invalid $flag feature." } }
     return $c
 }
 function Write-Utf8([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false))) }
@@ -206,7 +206,15 @@ Invoke-AgentStep '5 signed agent update' {
         [IO.File]::Replace($temp, $PSCommandPath, $null)
     } finally { if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
-Invoke-AgentStep '6 status' {
+Invoke-AgentStep '6 remote desktop services' {
+    foreach ($name in @('RustDesk', 'AnyDesk')) {
+        $remote = Get-Service $name -ErrorAction SilentlyContinue
+        if (-not $remote) { continue }
+        if ($remote.StartType -ne 'Automatic') { Set-Service $name -StartupType Automatic }
+        if ($remote.Status -ne 'Running') { Start-Service $name }
+    }
+}
+Invoke-AgentStep '7 status' {
     $state = Get-Service $service -ErrorAction SilentlyContinue
     try { $configVersion = (ConvertFrom-FleetConfig ([IO.File]::ReadAllBytes($configPath))).version } catch { Write-AgentLog 'ERROR Cannot read applied config version.' }
     if ($state -and $state.Status -eq 'Running') {
