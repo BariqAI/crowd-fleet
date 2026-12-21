@@ -62,19 +62,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $failed = @()
           function Check([bool]$ok, [string]$name) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:failed += $name } }
-          $log = Get-Content C:\ProgramData\CrowdFleet\install.log -Raw
+          $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           $log
           Check ($log -notmatch 'ERROR') 'install.log has no ERROR'
           Check ((Get-Service sshd).Status -eq 'Running' -and (Get-Service sshd).StartType -eq 'Automatic') 'sshd running and automatic'
           Check (Test-Path C:\ProgramData\ssh\administrators_authorized_keys) 'admin authorized keys written'
           & "$env:WINDIR\System32\OpenSSH\sshd.exe" -t; Check ($LASTEXITCODE -eq 0) 'sshd config valid'
-          $tunnel = Get-Service 'WireGuardTunnel$crowd'
-          Check ($tunnel.Status -eq 'Running' -and $tunnel.StartType -eq 'Automatic') 'WireGuard tunnel service running and automatic'
+          $tunnel = Get-Service 'WireGuardTunnel$crowd' -ErrorAction SilentlyContinue
+          Check ($tunnel -and $tunnel.Status -eq 'Running' -and $tunnel.StartType -eq 'Automatic') 'WireGuard tunnel service running and automatic'
           Check ((sc.exe qfailure 'WireGuardTunnel$crowd' | Out-String) -match 'RESTART') 'tunnel restarts on failure'
           foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
           Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
-          $task = Get-ScheduledTask -TaskName CrowdFleet-Agent
-          Check ($task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
+          $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContinue
+          Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
           foreach ($name in 'RustDesk', 'AnyDesk') {
             $svc = Get-Service $name -ErrorAction SilentlyContinue
             Check ($svc -and $svc.Status -eq 'Running') "$name service running"
@@ -96,6 +96,6 @@ jobs:
           (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
           powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
-          $log = Get-Content C:\ProgramData\CrowdFleet\install.log -Raw
+          $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
           'PASS rerun clean'

@@ -80,15 +80,23 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     if ($null -eq $code -or $code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $code)." }
     return $output
 }
-function Invoke-NativeInput([string]$Exe, [string]$Arguments, [string]$Text) {
-    # Exact bytes on stdin: Windows PowerShell pipes and .NET Framework process stdin can add a BOM or CR.
+function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
+    # GUI programs (wireguard, rustdesk, AnyDesk) leave $LASTEXITCODE unset under &, and Windows PowerShell
+    # stdin pipes add a BOM or CR; Start-Process with files waits, keeps the exit code and passes exact bytes.
     $dir = Join-Path ([IO.Path]::GetTempPath()) ('CrowdFleet-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
-        $in = Join-Path $dir 'in'; $out = Join-Path $dir 'out'
-        [IO.File]::WriteAllBytes($in, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
-        $process = Start-Process $Exe -ArgumentList $Arguments -RedirectStandardInput $in -RedirectStandardOutput $out -NoNewWindow -Wait -PassThru
+        $out = Join-Path $dir 'out'
+        $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; Wait = $true; PassThru = $true}
+        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        if ($quoted) { $options.ArgumentList = $quoted }
+        if ($Text) {
+            $options.RedirectStandardInput = Join-Path $dir 'in'
+            [IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
+        }
+        $process = Start-Process @options
         if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
+        if (-not (Test-Path $out)) { return '' }
         return ([IO.File]::ReadAllText($out)).Trim()
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -231,7 +239,7 @@ function Get-WireGuardTool {
 function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     Assert-LocalDeviceArgs $Name $Octet
     $privateKey = (Invoke-Native $Wg @('genkey') | Out-String).Trim()
-    $publicKey = Invoke-NativeInput $Wg 'pubkey' $privateKey
+    $publicKey = Invoke-Program $Wg @('pubkey') $privateKey
     $device = [ordered]@{v = 1; id = $null; name = $Name; tunnel_ip = "10.222.0.$Octet"; wg_private_key = $privateKey; wg_public_key = $publicKey; created = [DateTimeOffset]::UtcNow.ToString('o')}
     $bytes = [Text.Encoding]::UTF8.GetBytes(($device | ConvertTo-Json -Compress))
     ConvertFrom-DeviceBytes $bytes | Out-Null
@@ -330,13 +338,13 @@ function Install-RustDesk([string]$Password) {
             if (-not (Wait-Until { Test-Path $exe } 120)) { throw 'RustDesk installer did not create the expected executable.' }
         } finally { if (Test-Path $setup) { Start-Sleep -Seconds 5; Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
     }
-    if (-not (Wait-Until { Get-Service RustDesk -ErrorAction SilentlyContinue } 60)) { Invoke-Native $exe @('--install-service') | Out-Null }
+    if (-not (Wait-Until { Get-Service RustDesk -ErrorAction SilentlyContinue } 60)) { Invoke-Program $exe @('--install-service') | Out-Null }
     Set-Service RustDesk -StartupType Automatic
     Start-Service RustDesk
     # The elevated CLI writes the service profile, which covers the sign-in screen too.
-    Invoke-Native $exe @('--password', $Password) | Out-Null
+    Invoke-Program $exe @('--password', $Password) | Out-Null
     $script:rustdeskId = ''
-    [void](Wait-Until { $script:rustdeskId = ((& $exe --get-id | Out-String).Trim()); $script:rustdeskId -match '\A[0-9 ]{6,}\z' } 60)
+    [void](Wait-Until { $script:rustdeskId = Invoke-Program $exe @('--get-id'); $script:rustdeskId -match '\A[0-9 ]{6,}\z' } 60)
     return $script:rustdeskId
 }
 function Install-AnyDesk([string]$Password) {
@@ -353,9 +361,9 @@ function Install-AnyDesk([string]$Password) {
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
-    Invoke-NativeInput $exe '--set-password' $Password | Out-Null
+    Invoke-Program $exe @('--set-password') $Password | Out-Null
     $script:anydeskId = ''
-    [void](Wait-Until { $script:anydeskId = ((& $exe --get-id | Out-String).Trim()); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
+    [void](Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
     return $script:anydeskId
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -442,7 +450,7 @@ try {
     Protect-FleetPath $conf
     Write-Utf8 $conf $tunnel
     $service = 'WireGuardTunnel$crowd'
-    if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Invoke-Native $wireguard @('/installtunnelservice', $conf) | Out-Null }
+    if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Invoke-Program $wireguard @('/installtunnelservice', $conf) | Out-Null }
     Set-Service $service -StartupType Automatic
     # Windows itself restarts a tunnel that exited; WireGuard for Windows does not retry a failed start.
     Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
