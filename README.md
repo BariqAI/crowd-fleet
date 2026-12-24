@@ -6,12 +6,12 @@ updates. The public repo holds no secrets.
 
 ## The setup command
 
-Open https://fhijazi.com/fleet/ on the PC: it validates the name and number and copies the
+Open https://fleet.bariq.ai/ on the PC: it validates the name and number and copies the
 command below with them filled in. On the target Windows 10/11 PC, in an **elevated** PowerShell (Run as administrator) — the owner's
 consent for this PC:
 
 ```powershell
-Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://fleet.bariq.ai/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 One UAC prompt, then fully unattended. It installs, idempotently:
@@ -62,7 +62,7 @@ ssh -N -L 13389:10.222.0.<octet>:3389 ftower    # then RDP to localhost:13389
 ## Why this is isolated
 
 Peers live in the fleet's `SUPPORT_WG_PEERS` class ([docs/DESIGN.md](docs/DESIGN.md)): one `/32` each on
-the existing `wg0` (UDP 51820, endpoint `crowd-fleet.fhijazi.com`), peered on arm-1 only. The hub has
+the existing `wg0` (UDP 51820, endpoint `hub.bariq.ai`), peered on arm-1 only. The hub has
 `ip_forward = 0` and drops everything a support peer originates, so a compromised PC can reach
 **nothing**: not the hub's sshd, not the gost proxies, not other peers, not the fleet or its LAN. The
 operator's connections go out from the hub; only replies come back. Revoking a PC is one entry out of

@@ -51,12 +51,12 @@
     <li>
       <strong>Finish on ftower.</strong>
       At the end it prints a line starting with <kbd>hub/cf-device adopt</kbd> and copies the peer entry to the clipboard. Run that line on ftower. The PC connects by itself within two minutes.
-      <p class="note">Installs OpenSSH, WireGuard, Remote Desktop (Pro editions), RustDesk and AnyDesk (IDs and password shown at the end), WSL2 and Docker Desktop, plus an hourly self-repair task. Turns off sleep on AC power. Reboot once afterwards so WSL2 and Docker can finish. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/FarisHijazi/crowd-fleet">github.com/FarisHijazi/crowd-fleet</a>.</p>
+      <p class="note">Installs OpenSSH, WireGuard, Remote Desktop (Pro editions), RustDesk and AnyDesk (IDs and password shown at the end), WSL2 and Docker Desktop, plus an hourly self-repair task. Turns off sleep on AC power. Reboot once afterwards so WSL2 and Docker can finish. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/BariqAI/crowd-fleet">github.com/BariqAI/crowd-fleet</a>.</p>
     </li>
   </ol>
 </main>
 <script>
-  const url = 'https://farishijazi.github.io/crowd-fleet/install.ps1';
+  const url = 'https://fleet.bariq.ai/install.ps1';
   const $ = id => document.getElementById(id);
   function command(name, octet) {
     return "Set-ExecutionPolicy Bypass -Scope Process -Force; " +

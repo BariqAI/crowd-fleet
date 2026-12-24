@@ -44,7 +44,7 @@ try {
         foreach ($obsolete in @('10.223.', '51821', 'enroll', 'HMAC', 'config_signing_key', 'agent.version.json')) {
             Assert-Check (-not $source.Contains($obsolete)) "$label has no $obsolete"
         }
-        Assert-Check ($Base -eq 'https://farishijazi.github.io/crowd-fleet') "$label defaults to GitHub Pages"
+        Assert-Check ($Base -eq 'https://fleet.bariq.ai') "$label defaults to GitHub Pages"
     }
     try { Get-DownloadBytes 'https://127.0.0.1:1' | Out-Null } catch { }
     Assert-Check ($null -ne ('CrowdWebClient' -as [type])) 'WebClient subclass compiles on PowerShell 7'
@@ -62,7 +62,7 @@ try {
     }
     $accepted = Get-SignedBytes 'config.json' 'https://primary.example.com' $temp
     Assert-Check ([Convert]::ToBase64String($accepted) -ceq [Convert]::ToBase64String($sampleBytes)) 'fallback returns original signed bytes'
-    Assert-Check ($script:requests.Count -eq 3 -and $script:requests[1] -eq 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main/client/config.json') 'transport failure uses GitHub fallback'
+    Assert-Check ($script:requests.Count -eq 3 -and $script:requests[1] -eq 'https://raw.githubusercontent.com/BariqAI/crowd-fleet/master/client/config.json') 'transport failure uses GitHub fallback'
     $script:failPrimary = $false; $script:requests = @()
     $sampleBytes[0] = $sampleBytes[0] -bxor 1
     $currentPath = Join-Path $temp 'config.json'; Write-Utf8 $currentPath 'current config'

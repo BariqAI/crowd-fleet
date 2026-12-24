@@ -399,8 +399,8 @@ try:
         if not args:
             fail('new requires a name')
         device_base = os.environ.get('CROWD_DEVICE_URL_BASE', '').rstrip('/')
-        git_base = os.environ.get('CROWD_GIT_BASE', 'https://farishijazi.github.io/crowd-fleet').rstrip('/')
-        git_fallback = os.environ.get('CROWD_GIT_FALLBACK', 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main').rstrip('/')
+        git_base = os.environ.get('CROWD_GIT_BASE', 'https://fleet.bariq.ai').rstrip('/')
+        git_fallback = os.environ.get('CROWD_GIT_FALLBACK', 'https://raw.githubusercontent.com/BariqAI/crowd-fleet/master').rstrip('/')
         for url in (git_base, git_fallback, device_base):
             if url and not re.fullmatch(r'https://[A-Za-z0-9._~:/%-]+', url):
                 fail('base URLs must be HTTPS URLs without shell metacharacters')
