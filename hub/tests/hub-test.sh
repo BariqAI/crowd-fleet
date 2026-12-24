@@ -99,7 +99,7 @@ SUPPORT_WG_PEERS="{peers}" # keep trailing comment
                    PATH=str(binary) + os.pathsep + os.environ['PATH'], DEPLOY_LOG=str(folder / 'deploy.log'))
         shutil.copy2(source / 'hub/cf-sign', repo / 'hub/cf-sign')
         (repo / 'client/config.json').write_text(json.dumps(dict(version=1, hub_tunnel_ip='10.222.0.1',
-            hub_endpoint='crowd-fleet.fhijazi.com:51820', ssh_authorized_keys=['ssh-ed25519 AAAA test'])))
+            hub_endpoint='hub.bariq.ai:51820', ssh_authorized_keys=['ssh-ed25519 AAAA test'])))
         (repo / 'client/agent.ps1').write_bytes(b'# fixture\r\nWrite-Output "test"\r\n')
         return repo, env_file, env
 

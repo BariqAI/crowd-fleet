@@ -9,7 +9,7 @@ ping — so the operator reaches the PC, never the other way around.
 ## One-time setup on ftower
 
 ```sh
-git clone git@github.com:FarisHijazi/crowd-fleet.git ~/Projects/crowd-fleet
+git clone git@github.com:BariqAI/crowd-fleet.git ~/Projects/crowd-fleet
 # signing key already exists at ~/.config/crowd-fleet/signing.pem (0600, RSA-2048)
 # keep releases fresh + prune device files hourly:
 systemctl --user enable --now crowd-fleet-sync.timer   # unit files below
@@ -58,11 +58,11 @@ ssh -J debian@84.13.147.220 <windows-user>@10.222.0.<octet> hostname
 
 ### (b) The setup page — nothing to carry
 
-On the PC open https://fhijazi.com/fleet/, fill in name and number, copy, and paste into an
+On the PC open https://fleet.bariq.ai/, fill in name and number, copy, and paste into an
 elevated PowerShell. The copied line (Chocolatey's format, so it works on stock Windows PowerShell 5.1):
 
 ```powershell
-Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://fleet.bariq.ai/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 The PC generates its own keypair, completes the whole install, prints the

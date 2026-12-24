@@ -19,8 +19,8 @@ try:
     config = json.loads(Path(sys.argv[2]).read_bytes())
     if not isinstance(config, dict) or config.get('hub_tunnel_ip') != '10.222.0.1':
         raise ValueError('config hub_tunnel_ip must be 10.222.0.1')
-    if config.get('hub_endpoint') != 'crowd-fleet.fhijazi.com:51820':
-        raise ValueError('config hub_endpoint must be crowd-fleet.fhijazi.com:51820')
+    if config.get('hub_endpoint') != 'hub.bariq.ai:51820':
+        raise ValueError('config hub_endpoint must be hub.bariq.ai:51820')
     keys = config.get('ssh_authorized_keys')
     if not isinstance(keys, list) or any(not isinstance(k, str) or '\n' in k or '\r' in k for k in keys):
         raise ValueError('ssh_authorized_keys must be an array of single-line strings')

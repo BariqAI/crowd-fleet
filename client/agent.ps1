@@ -1,4 +1,4 @@
-param([string]$Base = 'https://farishijazi.github.io/crowd-fleet')
+param([string]$Base = 'https://fleet.bariq.ai')
 $script:SigningE = 'AQAB'
 $script:SigningN = 't6xlLWtBfqzOLD7S0SBpwi64Ol9HEj3ipsgTjS2bHxEiQVTbqG+KOeWq0+tVb1DF+5VryIYJGbOnDA+dDKgkUR8xPVa60R13uBj2DRbANvaLKkvDcfBIb2rtoBdT4lH0yZZliukeNGvY3RnvOR9s89YcPhfl4UyIErH/kyQ/Dk1uefs9pIWe1w2nBi4gyFgCe2y5DPgpNs52soybV6a/W+DUz7tGYFRG3XZ0kr1RrrJrpLutgNm3yJH4imRca3vA9sQ/0uIbTN0Uq9ou8OR0AaOCatQ1Fp2dUYdOjTr5ad9fiZ/3cnKGeqORjeKmKvhSY+WBq0RbWyvHFj7MTzecCQ=='
 function Assert-CrowdSignature([byte[]]$Data, [string]$SignatureB64, [string]$E, [string]$N) {
@@ -35,7 +35,7 @@ public class CrowdWebClient : WebClient {
 }
 function Get-SignedBytes([string]$Name, [string]$Base, [string]$Root) {
     $data = $null; $signature = $null
-    foreach ($source in @($Base, 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main')) {
+    foreach ($source in @($Base, 'https://raw.githubusercontent.com/BariqAI/crowd-fleet/master')) {
         try {
             $data = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + $Name)
             $signature = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + [IO.Path]::GetFileNameWithoutExtension($Name) + '.sig')

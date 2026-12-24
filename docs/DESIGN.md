@@ -15,7 +15,7 @@ updates. The repository is public and contains no secrets.
 family Windows PC                     Oracle arm-1 (hub)                     ftower (operator host)
 10.222.0.100-149/32      --WireGuard--> wg0: 10.222.0.1/24, UDP 51820       crowd-fleet checkout + signing key
 AllowedIPs = 10.222.0.1/32             ip_forward = 0, fleet_guard nft        device files + signed releases
-                                        SUPPORT_WG_PEERS (cloud-fleet PR 3)    static files for crowd.fhijazi.com
+                                        SUPPORT_WG_PEERS (cloud-fleet PR 3)    static files for fleet.bariq.ai
 ```
 
 * The crowd fleet rides the fleet's **existing** `wg0` on arm-1 through its `SUPPORT_WG_PEERS` class
@@ -24,7 +24,7 @@ AllowedIPs = 10.222.0.1/32             ip_forward = 0, fleet_guard nft        de
   peer's replies ride the `ct state established,related` rule.
 * Nothing here creates a second WireGuard interface, subnet, nftables table or cloud firewall port.
 * Hub public key `VGp2gtvJ5fPcCTHwxbaxubuB8FetSbRbHSUbH9bihwg=`. Endpoint
-  `crowd-fleet.fhijazi.com:51820` (DNS-only A record to `145.241.152.196`, TTL 300).
+  `hub.bariq.ai:51820` (DNS-only A record to `145.241.152.196`, TTL 300).
 * Peer addresses are `10.222.0.100` to `10.222.0.149`, one `/32` each. A peer's own `AllowedIPs` is
   exactly `10.222.0.1/32`. No `0.0.0.0/0` anywhere.
 * The operator reaches a PC from the hub: `ssh -J debian@84.13.147.220 <user>@10.222.0.<octet>` (the
@@ -41,7 +41,7 @@ generates the device's keypair on ftower and hands the PC a single device file:
    prints two things: the `SUPPORT_WG_PEERS` entry for the hub, and the one-liner for the PC.
 2. On the PC, the operator pastes the one-liner:
    ```powershell
-   powershell -NoProfile -c "irm https://crowd.fhijazi.com/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Id <id>"
+   powershell -NoProfile -c "irm https://fleet.bariq.ai/install.ps1 -OutFile $env:TEMP\cf.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File $env:TEMP\cf.ps1 -Id <id>"
    ```
    `install.ps1` re-launches itself elevated (one UAC prompt) and then runs with **no further input**.
 3. `install.ps1` fetches `d/<id>.json` (device-specific, secret-bearing) and the signed, fleet-wide
@@ -50,7 +50,7 @@ generates the device's keypair on ftower and hands the PC a single device file:
 `-Blob <base64url>` is an alternative to `-Id`: the same device file inline. It needs no host beyond the
 public repository and is the form to use until something serves `d/`.
 
-**The setup command** (built and copied by `index.html`, served at https://fhijazi.com/fleet/, which ftower's Traefik proxies to this repo's Pages site farishijazi.com/crowd-fleet/; homelab `provision/traefik/config/crowd-fleet.yml`).
+**The setup command** (built and copied by `index.html`, served by GitHub Pages at https://fleet.bariq.ai/; https://fhijazi.com/fleet/ redirects there for the owner, homelab `provision/traefik/config/crowd-fleet.yml`).
 It is pasted, so it runs as a scriptblock: the installer never calls `exit` there, and when not elevated it
 opens an Administrator window that downloads and runs itself again with the same arguments. With `-Name <name> -Octet <n>` the PC generates its **own** keypair, writes its
 own `device.json`, and completes the whole install. Nothing is copied to the PC. The installer prints the
@@ -58,7 +58,7 @@ own `device.json`, and completes the whole install. Nothing is copied to the PC.
 `hub/cf-device adopt <name> <public_key> <octet> --run` on ftower, and the hourly agent brings the tunnel up
 by itself:
 ```powershell
-Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://farishijazi.github.io/crowd-fleet/install.ps1'))) -Name grandma-pc -Octet 101
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString('https://fleet.bariq.ai/install.ps1'))) -Name grandma-pc -Octet 101
 ```
 
 Device file (`d/<id>.json`, never committed):
@@ -90,7 +90,7 @@ shipped to or stored on any PC.
 ```json
 {
   "version": 1,
-  "hub_endpoint": "crowd-fleet.fhijazi.com:51820",
+  "hub_endpoint": "hub.bariq.ai:51820",
   "hub_public_key": "VGp2gtvJ5fPcCTHwxbaxubuB8FetSbRbHSUbH9bihwg=",
   "hub_tunnel_ip": "10.222.0.1",
   "ssh_authorized_keys": ["ssh-ed25519 AAAA... comment"],
@@ -104,8 +104,8 @@ with a valid signature.
 
 Files come from GitHub, tried in this order:
 
-1. `https://farishijazi.github.io/crowd-fleet/` (GitHub Pages on this repository, the primary source)
-2. `https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main/`
+1. `https://fleet.bariq.ai/` (GitHub Pages on this repository, the primary source)
+2. `https://raw.githubusercontent.com/BariqAI/crowd-fleet/master/`
 
 Paths: `install.ps1`, `client/agent.ps1`, `client/agent.sig`, `client/config.json`, `client/config.sig`.
 

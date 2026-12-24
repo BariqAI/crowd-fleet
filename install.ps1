@@ -1,5 +1,5 @@
 param(
-    [string]$Id, [string]$Blob, [string]$Base = 'https://farishijazi.github.io/crowd-fleet',
+    [string]$Id, [string]$Blob, [string]$Base = 'https://fleet.bariq.ai',
     [string]$Name, [int]$Octet,
     [switch]$DisableUAC, [switch]$DisableFirewall, [switch]$SkipDocker, [switch]$Force
 )
@@ -42,7 +42,7 @@ function Get-DownloadBytes([string]$Url) {
 }
 function Get-SignedBytes([string]$Name, [string]$Base, [string]$Root) {
     $data = $null; $signature = $null
-    foreach ($source in @($Base, 'https://raw.githubusercontent.com/FarisHijazi/crowd-fleet/main')) {
+    foreach ($source in @($Base, 'https://raw.githubusercontent.com/BariqAI/crowd-fleet/master')) {
         try {
             $data = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + $Name)
             $signature = Get-DownloadBytes ($source.TrimEnd('/') + '/client/' + [IO.Path]::GetFileNameWithoutExtension($Name) + '.sig')
