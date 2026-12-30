@@ -262,22 +262,29 @@ function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
         try {
             $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
             if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
-            if (Test-Path (Join-Path $system 'sshd.exe')) { return $system }
-        } catch { Write-InstallLog "OpenSSH Windows capability unavailable ($($_.Exception.Message)); using the signed MSI." }
+            if (Test-Path (Join-Path $system 'sshd.exe')) { Write-InstallLog 'OpenSSH Server: using the Windows capability.'; return $system }
+            throw 'OpenSSH.Server capability reports installed but sshd.exe is missing.'
+        } catch { Write-InstallLog "OpenSSH Server: Windows capability unavailable ($($_.Exception.Message)); using the signed MSI." }
         if ($Source -eq 'capability') { throw 'OpenSSH capability requested but not available.' }
     }
     # Fallback for a PC whose Windows Update or DISM store is broken: a pinned, Microsoft-signed MSI.
     $architecture = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } elseif ([Environment]::Is64BitOperatingSystem) { 'Win64' } else { 'Win32' }
     $version = '10.4.0.0'; $tag = '10.4.0.0p1-Preview'
     $msi = Join-Path $Root 'openssh.msi'
+    # Install to a CrowdFleet-owned folder, so a stale System32 copy can never mask a failed MSI.
+    $target = Join-Path $env:ProgramFiles 'OpenSSH'
     try {
         Get-DownloadFile "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$tag/OpenSSH-$architecture-v$version.msi" $msi
+        # Print the real signer so a pattern mismatch on some Windows locale is diagnosable from the report.
+        $signer = (Get-AuthenticodeSignature $msi).SignerCertificate.Subject
+        Write-InstallLog "OpenSSH MSI signer: $signer"
         Assert-Publisher $msi 'O=Microsoft Corporation'
         $code = Invoke-MsiExec @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Retry
         if ($code -notin @(0, 3010)) { throw "OpenSSH MSI failed (exit $code)." }
     } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
-    foreach ($dir in @((Join-Path $env:ProgramFiles 'OpenSSH'), $system)) { if (Test-Path (Join-Path $dir 'sshd.exe')) { return $dir } }
-    throw 'OpenSSH Server binaries not found after MSI install.'
+    if (-not (Test-Path (Join-Path $target 'sshd.exe'))) { throw "OpenSSH MSI reported success but sshd.exe is not in $target." }
+    Write-InstallLog "OpenSSH Server: installed from the signed MSI into $target."
+    return $target
 }
 function Set-SshdText([string]$Text, [string]$AdminGroup = 'administrators') {
     $directives = [ordered]@{PubkeyAuthentication = 'yes'; PasswordAuthentication = 'no'; PermitEmptyPasswords = 'no'; AllowTcpForwarding = 'no'; PermitTunnel = 'no'; GatewayPorts = 'no'}

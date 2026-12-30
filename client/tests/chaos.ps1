@@ -36,10 +36,16 @@ if ($Phase -eq 'break') {
         }
         'openssh-msi' {
             # A home PC with no OpenSSH Server: the signed MSI must take it the whole way.
+            # Stop the services first: a running sshd holds sshd.exe open and the removal silently leaves it behind.
+            Stop-Service sshd,ssh-agent -Force -ErrorAction SilentlyContinue
+            Set-Service sshd -StartupType Disabled -ErrorAction SilentlyContinue
             try { Remove-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null; 'removed OpenSSH.Server capability' }
             catch { "could not remove capability (continuing): $($_.Exception.Message)" }
-            Remove-Item "$env:WINDIR\System32\OpenSSH\sshd.exe" -Force -ErrorAction SilentlyContinue
-            "sshd.exe present after removal: $(Test-Path "$env:WINDIR\System32\OpenSSH\sshd.exe")"
+            Remove-Item "$env:WINDIR\System32\OpenSSH" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item "$env:ProgramFiles\OpenSSH" -Recurse -Force -ErrorAction SilentlyContinue
+            $left = Test-Path "$env:WINDIR\System32\OpenSSH\sshd.exe"
+            "sshd.exe present after removal: $left"
+            if ($left) { throw 'could not remove the capability binaries; the MSI path cannot be forced' }
         }
         'half-install' {
             # A previous attempt that died partway: sshd stopped, tunnel service gone, agent task missing.
@@ -72,10 +78,14 @@ if ($Phase -eq 'break') {
 $lastRun = Get-LastRun
 $svc = 'WireGuardTunnel$crowd'
 Check ((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running' -and (Get-Service sshd).StartType -eq 'Automatic') 'sshd running and automatic'
-& "$env:WINDIR\System32\OpenSSH\sshd.exe" -t 2>$null
-$sshdT = $LASTEXITCODE
-if ($sshdT -ne 0 -and (Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe")) { & "$env:ProgramFiles\OpenSSH\sshd.exe" -t 2>$null; $sshdT = $LASTEXITCODE }
-Check ($sshdT -eq 0) 'sshd config parses'
+# Validate the sshd the SERVICE actually runs, never whichever copy happens to exist.
+# The service PathName may be quoted or not; take the first token.
+$svcPath = [string](Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue).PathName
+$runningSshd = if ($svcPath -match '^"([^"]+)"') { $Matches[1] } else { ($svcPath -split '\s+')[0] }
+Check (-not [string]::IsNullOrWhiteSpace($runningSshd) -and (Test-Path $runningSshd)) "the sshd service points at a real binary ($runningSshd)"
+if ($Scenario -eq 'openssh-msi') { Check ($runningSshd -like "$env:ProgramFiles\OpenSSH\*") 'the sshd service runs the MSI-installed binary, not a leftover' }
+else { Check ($runningSshd -like "$env:WINDIR\System32\OpenSSH\*") 'the sshd service runs the Windows-capability binary' }
+if (Test-Path $runningSshd) { & $runningSshd -t 2>$null; $sshdT = $LASTEXITCODE } else { $sshdT = 1 }
 Check (Test-Path (Join-Path $sshDir 'administrators_authorized_keys')) 'admin authorized keys present'
 Check ($null -ne (Get-Service $svc -ErrorAction SilentlyContinue) -and (Get-Service $svc).Status -eq 'Running') 'WireGuard tunnel running'
 foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
@@ -96,7 +106,12 @@ if ($ExpectFailLane) {
 }
 
 switch ($Scenario) {
-    'openssh-msi' { Check ((Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe") -or ($lastRun -match 'MSI')) 'OpenSSH Server came from the MSI fallback' }
+    'openssh-msi' {
+        Check ($lastRun -match 'OpenSSH Server: installed from the signed MSI into') 'the installer logged that OpenSSH came from the signed MSI'
+        Check ($lastRun -notmatch 'OpenSSH Server: using the Windows capability') 'the capability path was not used'
+        Check (Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe") 'sshd.exe exists in the MSI install folder'
+        Check ($lastRun -match 'OpenSSH MSI signer: O=Microsoft Corporation') 'the MSI signer matched the expected publisher'
+    }
     default { }
 }
 
