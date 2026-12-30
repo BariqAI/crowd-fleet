@@ -273,8 +273,8 @@ function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
     try {
         Get-DownloadFile "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$tag/OpenSSH-$architecture-v$version.msi" $msi
         Assert-Publisher $msi 'O=Microsoft Corporation'
-        $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
-        if ($process.ExitCode -notin @(0, 3010)) { throw "OpenSSH MSI failed (exit $($process.ExitCode))." }
+        $code = Invoke-MsiExec @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Retry
+        if ($code -notin @(0, 3010)) { throw "OpenSSH MSI failed (exit $code)." }
     } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
     foreach ($dir in @((Join-Path $env:ProgramFiles 'OpenSSH'), $system)) { if (Test-Path (Join-Path $dir 'sshd.exe')) { return $dir } }
     throw 'OpenSSH Server binaries not found after MSI install.'
@@ -349,6 +349,24 @@ function Resolve-Device([string]$Id, [string]$Blob, [string]$Base, [string]$Save
 function Assert-LocalDeviceArgs([string]$Name, [int]$Octet) {
     if ($Name -cnotmatch '\A[a-z0-9][a-z0-9-]{0,31}\z' -or $Octet -lt 100 -or $Octet -gt 149) { throw 'Usage: -Name <lowercase-name, 1-32 letters/digits/hyphens> -Octet <100..149>; both are required. Alternatively use -Id, -Blob, or saved device.json.' }
 }
+function Invoke-MsiExec([string[]]$MsiArgs, [switch]$Retry) {
+    # Windows runs ONE Windows Installer at a time. The install lanes are parallel, and a PC may also have
+    # Windows Update or another vendor's installer holding it, so serialise on a named mutex and retry 1618.
+    $mutex = New-Object Threading.Mutex($false, 'Global\CrowdFleet-MsiExec')
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne((New-TimeSpan -Minutes 10)) } catch [Threading.AbandonedMutexException] { $owned = $true }
+        for ($attempt = 1; ; $attempt++) {
+            $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList $MsiArgs -Wait -PassThru
+            # 1618 = another installation is in progress; 0 and 3010 (reboot required) are success.
+            if (-not $Retry -or $process.ExitCode -ne 1618 -or $attempt -ge 6) { return $process.ExitCode }
+            Start-Sleep -Seconds (10 * $attempt)
+        }
+    } finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
 function Get-WireGuardMsi([string]$Directory) {
     $msi = Join-Path $Directory 'wireguard.msi'
     $architecture = 'amd64'
@@ -367,8 +385,8 @@ function Get-WireGuardTool {
     $msi = Get-WireGuardMsi $script:scratch
     $extracted = Join-Path $script:scratch 'extracted'
     # Administrative extraction stages only wg.exe; no software is installed before config verification.
-    $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/a', ('"' + $msi + '"'), '/qn', '/norestart', ('TARGETDIR="' + $extracted + '"')) -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "WireGuard MSI extraction failed (exit $($process.ExitCode))." }
+    $code = Invoke-MsiExec @('/a', ('"' + $msi + '"'), '/qn', '/norestart', ('TARGETDIR="' + $extracted + '"'))
+    if ($code -ne 0) { throw "WireGuard MSI extraction failed (exit $code)." }
     $tools = @(Get-ChildItem $extracted -Filter wg.exe -Recurse)
     if ($tools.Count -ne 1) { throw 'WireGuard MSI did not contain exactly one wg.exe.' }
     return $tools[0].FullName
@@ -602,9 +620,9 @@ try {
                 $msi = Join-Path $root 'wireguard.msi'
                 try {
                     $msi = Get-WireGuardMsi $root
-                    $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
-                    if ($process.ExitCode -notin @(0, 3010)) { throw "Windows Installer failed (exit $($process.ExitCode))." }
-                    if ($process.ExitCode -eq 3010) { Write-InstallLog 'WireGuard requests a reboot; no reboot performed.' }
+                    $code = Invoke-MsiExec @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Retry
+                    if ($code -notin @(0, 3010)) { throw "Windows Installer failed (exit $code)." }
+                    if ($code -eq 3010) { Write-InstallLog 'WireGuard requests a reboot; no reboot performed.' }
                 } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
             }
             if (-not (Test-Path $wireguard)) { throw 'WireGuard installation failed.' }

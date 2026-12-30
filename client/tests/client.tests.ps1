@@ -219,6 +219,15 @@ try {
     Assert-Check ($retryResult -ceq 'done' -and $script:retryCount -eq 3) 'Invoke-WithRetry succeeds after transient failures'
     Assert-Throws { Invoke-WithRetry { throw 'always' } 2 0 } 'Invoke-WithRetry rethrows after exhausting tries'
     Assert-Check ($null -ne (Get-Command Install-OpenSSHServer -ErrorAction SilentlyContinue)) 'Install-OpenSSHServer fallback helper is defined'
+    # Windows allows one MSI at a time and the lanes are parallel: the ONLY msiexec launch must be inside Invoke-MsiExec.
+    $installerText = Get-Content $installer -Raw
+    $launches = [regex]::Matches($installerText, '(?m)^.*msiexec\.exe.*$')
+    Assert-Check ($launches.Count -eq 1) "exactly one msiexec.exe launch exists ($($launches.Count) found)"
+    $guardBody = [regex]::Match($installerText, '(?s)function Invoke-MsiExec\(.*?\n\}').Value
+    Assert-Check ($guardBody -and $launches[0].Value.Trim().StartsWith('$process = Start-Process') -and $guardBody.Contains($launches[0].Value.Trim())) 'the msiexec launch lives inside Invoke-MsiExec'
+    Assert-Check ($installerText.Contains("'Global\CrowdFleet-MsiExec'") -and $installerText.Contains('-ne 1618')) 'the guard uses a named mutex and retries 1618'
+    Assert-Check (([regex]::Matches($installerText, 'Invoke-MsiExec @\(').Count) -eq 3) 'all three msiexec call sites use the guard'
+    Assert-Check (([regex]::Matches($installerText, 'Invoke-MsiExec @\([^\r\n]*\) -Retry').Count) -eq 2) 'both real installs retry on a busy installer; the read-only extraction does not'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
