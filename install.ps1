@@ -147,7 +147,7 @@ function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
     }
 }
 function Repair-SshPermissions([string]$SshDir) {
-    # Current Windows builds of sshd refuse to start when others can write to these folders or read the host keys.
+    # Some Windows builds of sshd refuse to start when others can write to these folders or read the host keys.
     $logs = Join-Path $SshDir 'logs'
     New-Item -ItemType Directory -Path $logs -Force | Out-Null
     foreach ($dir in @($SshDir, $logs)) { Protect-FleetPath $dir -UsersRead }
