@@ -6,6 +6,17 @@ Nothing here ever talks to arm-1's files directly: peer admission goes through t
 `fleet_guard.nft`. A support peer can originate nothing on the hub — no sshd, no gost proxy, not even
 ping — so the operator reaches the PC, never the other way around.
 
+## Install reports
+
+Every install sends a report to `https://report.bariq.ai` (`inbox-worker.js`, Cloudflare Worker `crowd-fleet-inbox`, KV `REPORTS`,
+kept 30 days). It is encrypted on the PC to `~/.config/crowd-fleet/inbox.pem`; the Worker cannot read it. Read reports with
+`hub/cf-inbox` (newest per PC) or `hub/cf-inbox <name>` (with the log), and remove them with `hub/cf-inbox --delete <name>`.
+Anyone can send a report, so nothing is adopted automatically: check it is the PC you expect, then run its `adopt` line.
+Losing `inbox.pem` means replacing `$script:ReportN` in `install.ps1`.
+
+`install.ps1 -AllowSshFrom <LAN IP>` also opens SSH to one private address; remove it with
+`Remove-NetFirewallRule -Name CrowdFleet-SSH-LAN`.
+
 ## One-time setup on ftower
 
 ```sh

@@ -50,8 +50,8 @@
       <p class="note">If it ends with <kbd>NOT FINISHED</kbd>, paste the same command again: it repairs what failed and keeps this PC's name and key. Details are in <kbd>C:\ProgramData\CrowdFleet\install.log</kbd>.</p>
     </li>
     <li>
-      <strong>Finish on ftower.</strong>
-      At the end it prints a line starting with <kbd>hub/cf-device adopt</kbd> and copies the peer entry to the clipboard. Run that line on ftower. The PC connects by itself within two minutes.
+      <strong>That's it on this PC.</strong>
+      It sends the support operator an encrypted report: this PC's name, user, network addresses, install log, and the RustDesk and AnyDesk IDs and password. Nothing needs to be copied by hand. The operator then approves the PC on ftower (<kbd>hub/cf-inbox</kbd>).
       <p class="note">Installs OpenSSH Server, WireGuard, Remote Desktop (Pro editions), RustDesk and AnyDesk (IDs and password shown at the end), WSL2 and Docker Desktop, plus an hourly self-repair task. Turns off sleep on AC power. Reboot once afterwards so WSL2 and Docker can finish. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/BariqAI/crowd-fleet">github.com/BariqAI/crowd-fleet</a>.</p>
     </li>
   </ol>
