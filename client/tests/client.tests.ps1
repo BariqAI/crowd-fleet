@@ -188,6 +188,14 @@ try {
     $script:failedSteps = @(); $script:logging = $false
     $output = @(Invoke-InstallStep 'broken' { throw 'boom' }; Invoke-InstallStep 'next' { 'next ran' }) -join "`n"
     Assert-Check ($output.Contains('ERROR broken: boom') -and $output.Contains('next ran') -and ($script:failedSteps -join ',') -ceq 'broken') 'a failed install step is recorded and the next one still runs'
+    $script:failedSteps = @(); $script:lanes = @(); $script:laneState = @{}
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $slow = @(foreach ($n in 1..3) { Start-InstallLane "lane$n" @{n = $n; dir = $temp} { Start-Sleep -Seconds 3; Write-Utf8 (Join-Path $dir "lane$n") 'x'; "lane${n}: done" } })
+    $bad = Start-InstallLane 'bad' @{} { 'before'; throw 'lane boom' }
+    $output = @($slow + $bad | ForEach-Object { Complete-InstallLane $_ }) -join "`n"
+    Assert-Check ($watch.Elapsed.TotalSeconds -lt 8) 'three 3-second lanes run at the same time'
+    Assert-Check ((Test-Path (Join-Path $temp 'lane3')) -and $script:laneState['lane3'] -ceq 'lane3: done') 'lanes get installer functions and their variables'
+    Assert-Check ($output.Contains('before') -and $output.Contains('ERROR bad: lane boom') -and ($script:failedSteps -join ',') -ceq 'bad' -and $script:lanes.Count -eq 0) 'a failed lane is reported with its output and does not stop the others'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"

@@ -172,6 +172,35 @@ function Invoke-InstallStep([string]$StepName, [scriptblock]$StepAction) {
         Write-InstallLog "ERROR ${StepName}: $($_.Exception.Message)"
     }
 }
+function Start-InstallLane([string]$LaneName, [hashtable]$LaneVariables, [scriptblock]$LaneAction) {
+    # Lanes are runspaces: they share nothing with the installer except copies of its functions and $LaneVariables.
+    $state = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($function in @(Get-ChildItem function: | Where-Object { -not $_.ModuleName })) {
+        $state.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry($function.Name, $function.Definition)))
+    }
+    foreach ($key in $LaneVariables.Keys) {
+        $state.Variables.Add((New-Object Management.Automation.Runspaces.SessionStateVariableEntry($key, $LaneVariables[$key], '')))
+    }
+    $shell = [powershell]::Create($state)
+    [void]$shell.AddScript("`$ErrorActionPreference = 'Stop'; `$ConfirmPreference = 'None'; `$ProgressPreference = 'SilentlyContinue'`n" + $LaneAction.ToString())
+    $output = New-Object 'Management.Automation.PSDataCollection[psobject]'
+    $lane = [pscustomobject]@{Name = $LaneName; Shell = $shell; Output = $output; Async = $shell.BeginInvoke((New-Object 'Management.Automation.PSDataCollection[psobject]'), $output)}
+    $script:lanes += $lane
+    return $lane
+}
+function Complete-InstallLane($Lane) {
+    $failure = $null
+    try { [void]$Lane.Shell.EndInvoke($Lane.Async) } catch { $failure = $_.Exception; if ($failure.InnerException) { $failure = $failure.InnerException } }
+    $lines = @($Lane.Output | ForEach-Object { "$_" })
+    foreach ($line in $lines) { Write-InstallLog $line }
+    if ($failure) {
+        $script:failedSteps += $Lane.Name
+        $script:laneState[$Lane.Name] = "$($Lane.Name): FAILED"
+        Write-InstallLog "ERROR $($Lane.Name): $($failure.Message)"
+    } elseif ($lines.Count) { $script:laneState[$Lane.Name] = $lines[-1] }
+    $Lane.Shell.Dispose()
+    $script:lanes = @($script:lanes | Where-Object { $_ -ne $Lane })
+}
 function Set-SshdText([string]$Text) {
     $directives = [ordered]@{PubkeyAuthentication = 'yes'; PasswordAuthentication = 'no'; PermitEmptyPasswords = 'no'; AllowTcpForwarding = 'no'; PermitTunnel = 'no'; GatewayPorts = 'no'}
     $blocks = [regex]::Split($Text, '(?im)(?=^[ \t]*Match[ \t]+[^\r\n]+)')
@@ -404,6 +433,8 @@ $script:logging = $false
 $script:scratch = $null
 $exitCode = 0
 $script:failedSteps = @()
+$script:lanes = @()
+$script:laneState = @{}
 try {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -438,7 +469,9 @@ try {
     Save-Device $saved $resolved.Bytes
     $script:logging = $true
     Write-InstallLog 'Device and signed config validated; applying installation.'
-    Invoke-InstallStep 'OpenSSH Server' {
+    $password = Get-RemotePassword $root $device
+    Write-InstallLog 'Installing OpenSSH Server, WireGuard, RustDesk and AnyDesk at the same time; this can take several minutes.'
+    $sshLane = Start-InstallLane 'OpenSSH Server' @{config = $config} {
         $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
         if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
         $sshDir = Join-Path $env:ProgramData 'ssh'
@@ -464,7 +497,7 @@ try {
         Start-SshServer
         if (Get-Service ssh-agent -ErrorAction SilentlyContinue) { Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent }
     }
-    Invoke-InstallStep 'WireGuard tunnel' {
+    $wireguardLane = Start-InstallLane 'WireGuard tunnel' @{root = $root; conf = $conf; tunnel = $tunnel} {
         $wireguard = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
         if (-not (Test-Path $wireguard)) {
             try {
@@ -492,6 +525,22 @@ try {
         Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
         if ((Get-Service $service).Status -eq 'Running') { Restart-Service $service } else { Start-Service $service }
     }
+    $remoteLanes = @()
+    if ($config.features.rustdesk) { $remoteLanes += Start-InstallLane 'RustDesk' @{root = $root; password = $password} { "RustDesk: ID $(Install-RustDesk $password)" } }
+    else { $script:laneState['RustDesk'] = 'RustDesk: skipped: feature disabled' }
+    if ($config.features.anydesk) { $remoteLanes += Start-InstallLane 'AnyDesk' @{root = $root; password = $password} { "AnyDesk: ID $(Install-AnyDesk $password)" } }
+    else { $script:laneState['AnyDesk'] = 'AnyDesk: skipped: feature disabled' }
+    Complete-InstallLane $sshLane
+    Complete-InstallLane $wireguardLane
+    # Windows runs one feature install and one MSI at a time, so WSL and Docker wait for OpenSSH and WireGuard.
+    $dockerLane = $null
+    if ($config.features.docker -and -not $SkipDocker) {
+        $dockerLane = Start-InstallLane 'Docker' @{root = $root} {
+            try { "Virtualization: $(Enable-Virtualization)" } catch { "Virtualization: WARNING failed: $($_.Exception.Message)" }
+            try { "Docker: $(Install-Docker)" } catch { "Docker: WARNING failed: $($_.Exception.Message)" }
+        }
+    } else { $script:laneState['Docker'] = 'Docker: skipped: feature disabled or -SkipDocker' }
+    # After OpenSSH: installing it adds a firewall rule open to everyone, which this turns off.
     Invoke-InstallStep 'Firewall rules' { Set-FleetFirewall $config.hub_tunnel_ip -Force }
     $script:rdpState = 'skipped: feature disabled'
     Invoke-InstallStep 'Remote Desktop' {
@@ -507,23 +556,9 @@ try {
         }
     }
     Write-InstallLog "RDP: $script:rdpState"
-    $virtualState = 'skipped: -SkipDocker'
-    $dockerState = 'skipped: feature disabled or -SkipDocker'
-    if ($config.features.docker -and -not $SkipDocker) {
-        try { $virtualState = Enable-Virtualization } catch { $virtualState = "WARNING failed: $($_.Exception.Message)" }
-        try { $dockerState = Install-Docker } catch { $dockerState = "WARNING failed: $($_.Exception.Message)" }
-    }
-    Write-InstallLog "Virtualization: $virtualState"
-    Write-InstallLog "Docker: $dockerState"
-    $password = Get-RemotePassword $root $device
-    $rustdeskState = 'skipped: feature disabled'
-    if ($config.features.rustdesk) { try { $rustdeskState = "ID $(Install-RustDesk $password)" } catch { $rustdeskState = "WARNING failed: $($_.Exception.Message)" } }
-    $anydeskState = 'skipped: feature disabled'
-    if ($config.features.anydesk) { try { $anydeskState = "ID $(Install-AnyDesk $password)" } catch { $anydeskState = "WARNING failed: $($_.Exception.Message)" } }
-    Write-InstallLog "RustDesk: $rustdeskState"
-    Write-InstallLog "AnyDesk: $anydeskState"
     # A sleeping PC cannot be reached; on battery Windows keeps its own settings.
     foreach ($setting in @('standby-timeout-ac', 'hibernate-timeout-ac')) { try { Invoke-Native powercfg.exe @('/change', $setting, '0') | Out-Null } catch { Write-InstallLog "WARNING powercfg $setting failed." } }
+    foreach ($lane in $remoteLanes) { Complete-InstallLane $lane }
     $script:agentReady = $false
     Invoke-InstallStep 'Self-repair agent' {
         [IO.File]::WriteAllBytes((Join-Path $root 'config.json'), $configBytes)
@@ -561,8 +596,13 @@ try {
             Write-InstallLog 'Firewall ON for Domain, Public and Private; access restricted to the hub.'
         }
     }
+    if ($dockerLane) {
+        if (-not $device.id) { Write-PeerInstructions $device }
+        Write-InstallLog 'This PC can be adopted now. Keep this window open: WSL2 and Docker are still installing.'
+        Complete-InstallLane $dockerLane
+    }
     $tunnelIP = [regex]::Match($tunnel, '(?m)^Address = ([^/]+)/32').Groups[1].Value
-    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $script:agentReady)`nRDP: $script:rdpState`nDocker: $dockerState`nRustDesk: $rustdeskState`nAnyDesk: $anydeskState`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
+    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $script:agentReady)`nRDP: $script:rdpState`n$($script:laneState['Docker'])`n$($script:laneState['RustDesk'])`n$($script:laneState['AnyDesk'])`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
     # Locally generated identities have no id; print on every run so a resumed install can still be adopted.
     if (-not $device.id) { Write-PeerInstructions $device }
     if ($script:failedSteps.Count) {
@@ -573,6 +613,7 @@ try {
     Write-InstallLog "ERROR Installation failed: $($_.Exception.Message)"
     $exitCode = 1
 } finally {
+    foreach ($lane in $script:lanes) { [void]$lane.Shell.BeginStop($null, $null) }
     if ($script:scratch -and (Test-Path -LiteralPath $script:scratch)) { Remove-Item -LiteralPath $script:scratch -Recurse -Force }
 }
 # Pasted one-liners run this as a scriptblock, where exit would close the user's window.
