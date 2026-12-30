@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y openssl python3-cryptography
       - run: |
-          for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1; do
+          for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1 client/tests/chaos.ps1; do
             pwsh -NoProfile -Command "\$e=\$null;\$t=\$null;[System.Management.Automation.Language.Parser]::ParseFile('$f',[ref]\$t,[ref]\$e) > \$null; if(\$e.Count){\$e|ForEach-Object{\$_.Message}; exit 1} else {'PARSE OK  $f'}"
           done
       - run: pwsh -NoProfile -File client/tests/client.tests.ps1
@@ -112,3 +112,79 @@ jobs:
           if (@($log -split "`n" | Select-String 'cf-device adopt ci-runner').Count -le $before) { throw 'rerun did not print the adopt line again' }
           if ($last -notmatch 'AnyDesk: ID [0-9]{6,}') { throw 'rerun lost the AnyDesk ID' }
           'PASS rerun clean'
+
+  chaos:
+    # Each job puts a fresh Windows into a worst-case state, then proves the installer still takes full control.
+    needs: [client]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.experimental == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2019, scenario: broken-acl }
+          - { os: windows-2022, scenario: broken-acl }
+          - { os: windows-2025, scenario: broken-acl }
+          - { os: windows-2019, scenario: openssh-msi }
+          - { os: windows-2022, scenario: openssh-msi }
+          - { os: windows-2025, scenario: openssh-msi }
+          - { os: windows-2022, scenario: half-install, preinstall: true }
+          - { os: windows-2025, scenario: half-install, preinstall: true }
+          - { os: windows-2022, scenario: offline-anydesk, expectFail: AnyDesk, recover: true }
+          - { os: windows-11-arm, scenario: broken-acl, experimental: true }
+    env:
+      BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+    steps:
+      - name: Masked remote password (public logs)
+        shell: powershell
+        run: |
+          $pw = [guid]::NewGuid().ToString('N')
+          Write-Output "::add-mask::$pw"
+          New-Item C:\ProgramData\CrowdFleet -ItemType Directory -Force | Out-Null
+          [IO.File]::WriteAllText('C:\ProgramData\CrowdFleet\remote-password.txt', $pw)
+      - name: Pre-install once (for the resume scenario)
+        if: matrix.preinstall
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+      - name: Break the machine
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase break -Scenario ${{ matrix.scenario }}
+      - name: Install exactly as pasted from the setup page (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          $extra = @()
+          if ('${{ matrix.scenario }}' -eq 'openssh-msi') { $extra += @('-OpenSSHSource','msi') }
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker @extra
+      - name: Verify full control
+        shell: pwsh
+        run: |
+          $ef = '${{ matrix.expectFail }}'
+          if ($ef) { pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario '${{ matrix.scenario }}' -ExpectFailLane $ef }
+          else { pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario '${{ matrix.scenario }}' }
+      - name: Recover the blocked dependency and prove a clean rerun
+        if: matrix.recover
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase break -Scenario unblock-anydesk
+      - name: Reinstall after recovery (idempotent, fully clean)
+        if: matrix.recover
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+      - name: Verify clean after recovery
+        if: matrix.recover
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario clean
+      - name: Dump install log on failure
+        if: failure()
+        shell: pwsh
+        run: Get-Content C:\ProgramData\CrowdFleet\install.log -ErrorAction SilentlyContinue

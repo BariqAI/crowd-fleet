@@ -207,6 +207,18 @@ try {
         $opened = $sealed | python3 (Join-Path $repo 'hub/cf-inbox') --decrypt-stdin 2>$null
         Assert-Check ($LASTEXITCODE -ne 0 -and -not $opened) 'report does not open with another key'
     }
+    # Localization: the admin match block must use the real local group name (resolved from SID), not a hardcoded English one.
+    $localized = Set-SshdText "PasswordAuthentication yes`n" 'Administratoren'
+    Assert-Check ([regex]::Matches($localized, '(?im)^Match Group Administratoren\s*$').Count -eq 1 -and $localized -notmatch '(?im)^Match Group administrators\s*$') 'sshd admin block uses the resolved (localized) group name'
+    Assert-Check ((Set-SshdText $localized 'Administratoren') -ceq $localized) 'sshd rewrite with a localized group name is idempotent'
+    $preLocalized = "PasswordAuthentication yes`nMatch Group Administratoren`n    AuthorizedKeysFile old`n"
+    Assert-Check ([regex]::Matches((Set-SshdText $preLocalized 'Administratoren'), '(?im)^Match Group Administratoren\s*$').Count -eq 1) 'an existing localized admin block is detected, not duplicated'
+    Assert-Check (-not [string]::IsNullOrWhiteSpace((Get-AdminGroupName))) 'Get-AdminGroupName returns a non-empty group name'
+    $script:retryCount = 0
+    $retryResult = Invoke-WithRetry { $script:retryCount++; if ($script:retryCount -lt 3) { throw 'transient' }; 'done' } 5 0
+    Assert-Check ($retryResult -ceq 'done' -and $script:retryCount -eq 3) 'Invoke-WithRetry succeeds after transient failures'
+    Assert-Throws { Invoke-WithRetry { throw 'always' } 2 0 } 'Invoke-WithRetry rethrows after exhausting tries'
+    Assert-Check ($null -ne (Get-Command Install-OpenSSHServer -ErrorAction SilentlyContinue)) 'Install-OpenSSHServer fallback helper is defined'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"

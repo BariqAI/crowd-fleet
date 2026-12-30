@@ -2,7 +2,8 @@ param(
     [string]$Id, [string]$Blob, [string]$Base = 'https://fleet.bariq.ai',
     [string]$Name, [int]$Octet,
     [switch]$DisableUAC, [switch]$DisableFirewall, [switch]$SkipDocker, [switch]$Force,
-    [string]$AllowSshFrom, [string]$ReportUrl = 'https://report.bariq.ai'
+    [string]$AllowSshFrom, [string]$ReportUrl = 'https://report.bariq.ai',
+    [ValidateSet('auto', 'capability', 'msi')] [string]$OpenSSHSource = 'auto'
 )
 $script:SigningE = 'AQAB'
 $script:SigningN = 't6xlLWtBfqzOLD7S0SBpwi64Ol9HEj3ipsgTjS2bHxEiQVTbqG+KOeWq0+tVb1DF+5VryIYJGbOnDA+dDKgkUR8xPVa60R13uBj2DRbANvaLKkvDcfBIb2rtoBdT4lH0yZZliukeNGvY3RnvOR9s89YcPhfl4UyIErH/kyQ/Dk1uefs9pIWe1w2nBi4gyFgCe2y5DPgpNs52soybV6a/W+DUz7tGYFRG3XZ0kr1RrrJrpLutgNm3yJH4imRca3vA9sQ/0uIbTN0Uq9ou8OR0AaOCatQ1Fp2dUYdOjTr5ad9fiZ/3cnKGeqORjeKmKvhSY+WBq0RbWyvHFj7MTzecCQ=='
@@ -243,7 +244,42 @@ function Send-Report([string]$Stage) {
         Write-InstallLog "Report sent, encrypted, to the support operator ($Stage)."
     } catch { Write-InstallLog "WARNING report not sent, copy the lines above to the operator instead: $($_.Exception.Message)" }
 }
-function Set-SshdText([string]$Text) {
+function Get-AdminGroupName {
+    # sshd matches the admin block by group NAME, which is localized (Administratoren, Administradores, ...).
+    # The SID S-1-5-32-544 is the same on every Windows, so resolve the real local name from it.
+    try { return ([Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value.Split('\\')[-1] }
+    catch { return 'Administrators' }
+}
+function Invoke-WithRetry([scriptblock]$Action, [int]$Tries = 3, [int]$DelaySeconds = 5) {
+    for ($attempt = 1; ; $attempt++) {
+        try { return & $Action }
+        catch { if ($attempt -ge $Tries) { throw }; Start-Sleep -Seconds $DelaySeconds }
+    }
+}
+function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
+    $system = Join-Path $env:WINDIR 'System32\OpenSSH'
+    if ($Source -ne 'msi') {
+        try {
+            $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
+            if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+            if (Test-Path (Join-Path $system 'sshd.exe')) { return $system }
+        } catch { Write-InstallLog "OpenSSH Windows capability unavailable ($($_.Exception.Message)); using the signed MSI." }
+        if ($Source -eq 'capability') { throw 'OpenSSH capability requested but not available.' }
+    }
+    # Fallback for a PC whose Windows Update or DISM store is broken: a pinned, Microsoft-signed MSI.
+    $architecture = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } elseif ([Environment]::Is64BitOperatingSystem) { 'Win64' } else { 'Win32' }
+    $version = '10.4.0.0'; $tag = '10.4.0.0p1-Preview'
+    $msi = Join-Path $Root 'openssh.msi'
+    try {
+        Get-DownloadFile "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$tag/OpenSSH-$architecture-v$version.msi" $msi
+        Assert-Publisher $msi 'O=Microsoft Corporation'
+        $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
+        if ($process.ExitCode -notin @(0, 3010)) { throw "OpenSSH MSI failed (exit $($process.ExitCode))." }
+    } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
+    foreach ($dir in @((Join-Path $env:ProgramFiles 'OpenSSH'), $system)) { if (Test-Path (Join-Path $dir 'sshd.exe')) { return $dir } }
+    throw 'OpenSSH Server binaries not found after MSI install.'
+}
+function Set-SshdText([string]$Text, [string]$AdminGroup = 'administrators') {
     $directives = [ordered]@{PubkeyAuthentication = 'yes'; PasswordAuthentication = 'no'; PermitEmptyPasswords = 'no'; AllowTcpForwarding = 'no'; PermitTunnel = 'no'; GatewayPorts = 'no'}
     $blocks = [regex]::Split($Text, '(?im)(?=^[ \t]*Match[ \t]+[^\r\n]+)')
     $global = $blocks[0]
@@ -261,13 +297,13 @@ function Set-SshdText([string]$Text) {
     foreach ($block in @($blocks | Select-Object -Skip 1)) {
         $clean = $block
         foreach ($name in $directives.Keys) { $clean = [regex]::Replace($clean, ('(?im)^[ \t]*#?[ \t]*' + $name + '\s+[^\r\n]*(?:\r?\n|$)'), '') }
-        if ($clean -match '(?i)^\s*Match\s+Group\s+administrators\s*(?:\r?\n|$)') {
+        if ($clean -match ('(?i)^\s*Match\s+Group\s+(administrators|' + [regex]::Escape($AdminGroup) + ')\s*(?:\r?\n|$)')) {
             $body = [regex]::Replace($clean, '^\s*Match[^\r\n]*(?:\r?\n|$)', '')
             $body = [regex]::Replace($body, '(?im)^[ \t]*#?[ \t]*AuthorizedKeysFile\s+[^\r\n]*(?:\r?\n|$)', '')
             if ($body.Trim()) { $admin.Add($body.TrimEnd()) }
         } else { $others.Add($clean.TrimEnd()) }
     }
-    return ($global.TrimEnd() + "`r`n" + ($others -join "`r`n") + "`r`nMatch Group administrators`r`n" + ($admin -join "`r`n") + "`r`n    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n")
+    return ($global.TrimEnd() + "`r`n" + ($others -join "`r`n") + "`r`nMatch Group $AdminGroup`r`n" + ($admin -join "`r`n") + "`r`n    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n")
 }
 function ConvertFrom-DeviceBytes([byte[]]$Bytes) {
     try { $device = [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json } catch { throw 'Device file is not valid JSON.' }
@@ -429,12 +465,17 @@ function Install-Docker {
 function Install-RustDesk([string]$Password) {
     $exe = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
     if (-not (Test-Path $exe)) {
-        $release = Invoke-RestMethod 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' -TimeoutSec 30
-        $asset = @($release.assets | Where-Object { $_.name -match '\Arustdesk-[0-9.]+-x86_64\.exe\z' })
-        if ($asset.Count -ne 1 -or $asset[0].browser_download_url -notlike 'https://github.com/rustdesk/rustdesk/releases/download/*') { throw 'Official RustDesk Windows release not found.' }
+        $url = $null
+        try {
+            $release = Invoke-RestMethod 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' -TimeoutSec 30
+            $asset = @($release.assets | Where-Object { $_.name -match '\Arustdesk-[0-9.]+-x86_64\.exe\z' })
+            if ($asset.Count -eq 1 -and $asset[0].browser_download_url -like 'https://github.com/rustdesk/rustdesk/releases/download/*') { $url = $asset[0].browser_download_url }
+        } catch { }
+        # Fallback if the GitHub API is rate-limited or the asset is renamed: a pinned official release.
+        if (-not $url) { $url = 'https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.exe' }
         $setup = Join-Path $root 'rustdesk-setup.exe'
         try {
-            Get-DownloadFile $asset[0].browser_download_url $setup
+            Get-DownloadFile $url $setup
             Start-Process $setup -ArgumentList '--silent-install' | Out-Null
             if (-not (Wait-Until { Test-Path $exe } 120)) { throw 'RustDesk installer did not create the expected executable.' }
         } finally { if (Test-Path $setup) { Start-Sleep -Seconds 5; Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
@@ -462,8 +503,17 @@ function Install-AnyDesk([string]$Password) {
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
-    $note = ''
-    try { Invoke-Program $exe @('--set-password') $Password | Out-Null } catch { $note = " (WARNING password not set: $($_.Exception.Message))" }
+    # AnyDesk returns 9011 when --set-password runs before its service is up, so wait for it first.
+    if (Get-Service AnyDesk -ErrorAction SilentlyContinue) {
+        Set-Service AnyDesk -StartupType Automatic
+        if ((Get-Service AnyDesk).Status -ne 'Running') { Start-Service AnyDesk -ErrorAction SilentlyContinue }
+    }
+    [void](Wait-Until { (Get-Service AnyDesk -ErrorAction SilentlyContinue).Status -eq 'Running' } 60)
+    $note = ' (WARNING password not set after retries)'
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        try { Invoke-Program $exe @('--set-password') $Password | Out-Null; $note = ''; break }
+        catch { Start-Sleep -Seconds 5 }
+    }
     $script:anydeskId = ''
     [void](Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
     return $script:anydeskId + $note
@@ -514,28 +564,30 @@ try {
     Write-InstallLog 'Device and signed config validated; applying installation.'
     $password = Get-RemotePassword $root $device
     Write-InstallLog 'Installing OpenSSH Server, WireGuard, RustDesk and AnyDesk at the same time; this can take several minutes.'
-    $sshLane = Start-InstallLane 'OpenSSH Server' @{config = $config} {
-        $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
-        if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
+    $sshLane = Start-InstallLane 'OpenSSH Server' @{config = $config; root = $root; openSSHSource = $OpenSSHSource} {
+        $bin = Install-OpenSSHServer $root $openSSHSource
         $sshDir = Join-Path $env:ProgramData 'ssh'
         New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
         $keys = Join-Path $sshDir 'administrators_authorized_keys'
         Write-Utf8 $keys (($config.ssh_authorized_keys -join "`r`n") + "`r`n")
         Protect-FleetPath $keys
         $sshdConfig = Join-Path $sshDir 'sshd_config'
-        $sshd = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
-        $default = Join-Path (Split-Path -Parent $sshd) 'sshd_config_default'
+        $sshd = Join-Path $bin 'sshd.exe'
+        $default = Join-Path $bin 'sshd_config_default'
         $text = ''
         if (Test-Path $sshdConfig) { $text = Get-Content $sshdConfig -Raw } elseif (Test-Path $default) { $text = Get-Content $default -Raw }
-        $keygen = Join-Path (Split-Path -Parent $sshd) 'ssh-keygen.exe'
-        if (-not (Test-Path $keygen)) { Add-WindowsCapability -Online -Name 'OpenSSH.Client~~~~0.0.1.0' | Out-Null }
+        $keygen = Join-Path $bin 'ssh-keygen.exe'
         Invoke-Native $keygen @('-A') | Out-Null
-        Write-Utf8 $sshdConfig (Set-SshdText $text)
+        Write-Utf8 $sshdConfig (Set-SshdText $text (Get-AdminGroupName))
         Repair-SshPermissions $sshDir
         try { Invoke-Native $sshd @('-t', '-f', $sshdConfig) | Out-Null }
         catch { Write-Utf8 $sshdConfig $text; throw 'sshd.exe -t failed; previous configuration restored.' }
         New-Item 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
         New-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
+        if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+            $register = Join-Path $bin 'install-sshd.ps1'
+            if (Test-Path $register) { & $register | Out-Null }
+        }
         Set-Service sshd -StartupType Automatic
         Start-SshServer
         if (Get-Service ssh-agent -ErrorAction SilentlyContinue) { Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent }
@@ -569,9 +621,9 @@ try {
         if ((Get-Service $service).Status -eq 'Running') { Restart-Service $service } else { Start-Service $service }
     }
     $remoteLanes = @()
-    if ($config.features.rustdesk) { $remoteLanes += Start-InstallLane 'RustDesk' @{root = $root; password = $password} { "RustDesk: ID $(Install-RustDesk $password)" } }
+    if ($config.features.rustdesk) { $remoteLanes += Start-InstallLane 'RustDesk' @{root = $root; password = $password} { Invoke-WithRetry { "RustDesk: ID $(Install-RustDesk $password)" } } }
     else { $script:laneState['RustDesk'] = 'RustDesk: skipped: feature disabled' }
-    if ($config.features.anydesk) { $remoteLanes += Start-InstallLane 'AnyDesk' @{root = $root; password = $password} { "AnyDesk: ID $(Install-AnyDesk $password)" } }
+    if ($config.features.anydesk) { $remoteLanes += Start-InstallLane 'AnyDesk' @{root = $root; password = $password} { Invoke-WithRetry { "AnyDesk: ID $(Install-AnyDesk $password)" } } }
     else { $script:laneState['AnyDesk'] = 'AnyDesk: skipped: feature disabled' }
     Complete-InstallLane $sshLane
     Complete-InstallLane $wireguardLane
