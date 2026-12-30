@@ -1,10 +1,13 @@
 param(
     [string]$Id, [string]$Blob, [string]$Base = 'https://fleet.bariq.ai',
     [string]$Name, [int]$Octet,
-    [switch]$DisableUAC, [switch]$DisableFirewall, [switch]$SkipDocker, [switch]$Force
+    [switch]$DisableUAC, [switch]$DisableFirewall, [switch]$SkipDocker, [switch]$Force,
+    [string]$AllowSshFrom, [string]$ReportUrl = 'https://report.bariq.ai'
 )
 $script:SigningE = 'AQAB'
 $script:SigningN = 't6xlLWtBfqzOLD7S0SBpwi64Ol9HEj3ipsgTjS2bHxEiQVTbqG+KOeWq0+tVb1DF+5VryIYJGbOnDA+dDKgkUR8xPVa60R13uBj2DRbANvaLKkvDcfBIb2rtoBdT4lH0yZZliukeNGvY3RnvOR9s89YcPhfl4UyIErH/kyQ/Dk1uefs9pIWe1w2nBi4gyFgCe2y5DPgpNs52soybV6a/W+DUz7tGYFRG3XZ0kr1RrrJrpLutgNm3yJH4imRca3vA9sQ/0uIbTN0Uq9ou8OR0AaOCatQ1Fp2dUYdOjTr5ad9fiZ/3cnKGeqORjeKmKvhSY+WBq0RbWyvHFj7MTzecCQ=='
+# Encrypts install reports; the private half exists only on ftower.
+$script:ReportN = '1bCCPVis0Avw0l0KB8jp3m+tazvblxwuod932BUIRLXxJ3tPb98RkDJuPuGh168XJU2mcyNqoadcacN/I50xaOOrk3G/oGlJZ10bN1eQbKj9l/EayOCVfVPS4i55ie5vfy8yR0m6k2KTMpkzRMXyoVWhdsaAomSX99uFsW2K02g7X8URXRgDL0SEIajn6tDixpLi+3nUfhMT7W/OlfcTdgO8Z0GKSFPpQp3+V8unn538TxwQG8pwdcPvn5q+x8USgGfb5Izndj0FuRJnP4kMTejpadsPl1vEvZ98b77X0IlOWg4t3cMoa8Mxdf4Au7M4IhyO6uG4isCVI4mipQRElYpv0EwediDgmv5Hb/CTaBcUZexmbOZM1HoBOXNLaB1NIdv/ARbZzCtrgfqC8KNs69U6ppAT7u0ICPQ16zm148GpGT9Yk9f7j9Z+Rd3xdWs5oFZMC4PWcbkDsVOyfbv8HEbPhVZh76331MVZXYz+C9+Ex2vVOSLM+TpgZwFjUv1J'
 function Assert-CrowdSignature([byte[]]$Data, [string]$SignatureB64, [string]$E, [string]$N) {
     $rsa = [Security.Cryptography.RSA]::Create()
     try {
@@ -200,6 +203,45 @@ function Complete-InstallLane($Lane) {
     } elseif ($lines.Count) { $script:laneState[$Lane.Name] = $lines[-1] }
     $Lane.Shell.Dispose()
     $script:lanes = @($script:lanes | Where-Object { $_ -ne $Lane })
+}
+function Protect-Report([byte[]]$Plain, [string]$N) {
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $keys = New-Object byte[] 64; $random.GetBytes($keys)
+    $aes = [Security.Cryptography.Aes]::Create()
+    $aes.Key = [byte[]]$keys[0..31]; $aes.GenerateIV()
+    $data = $aes.CreateEncryptor().TransformFinalBlock($Plain, 0, $Plain.Length)
+    $hmac = New-Object Security.Cryptography.HMACSHA256 -ArgumentList @(, [byte[]]$keys[32..63])
+    $rsa = [Security.Cryptography.RSA]::Create()
+    $p = New-Object Security.Cryptography.RSAParameters
+    $p.Modulus = [Convert]::FromBase64String($N); $p.Exponent = [Convert]::FromBase64String('AQAB')
+    $rsa.ImportParameters($p)
+    return [ordered]@{
+        v = 1
+        # Windows PowerShell 5.1's RSA provider supports OAEP only with SHA-1.
+        key = [Convert]::ToBase64String($rsa.Encrypt($keys, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA1))
+        iv = [Convert]::ToBase64String($aes.IV); data = [Convert]::ToBase64String($data)
+        mac = [Convert]::ToBase64String($hmac.ComputeHash([byte[]]($aes.IV + $data)))
+    } | ConvertTo-Json -Compress
+}
+function Send-Report([string]$Stage) {
+    if (-not $ReportUrl) { return }
+    try {
+        if ($ReportUrl -notmatch '\Ahttps://') { throw 'reports need HTTPS.' }
+        $log = ''
+        if ($script:logging) { $log = [string](Get-Content (Join-Path $root 'install.log') -Raw); $log = $log.Substring([Math]::Max(0, $log.Length - 8000)) }
+        $sshd = Get-Service sshd -ErrorAction SilentlyContinue
+        $report = [ordered]@{
+            name = $device.name; stage = $Stage; failed = ($script:failedSteps -join ', '); hostname = $env:COMPUTERNAME; user = (Get-ConsoleUser); installed_by = "$env:USERDOMAIN\$env:USERNAME"
+            windows = "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+            lan_ips = (@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notmatch '\A(127|169\.254)\.' } | ForEach-Object { $_.IPAddress }) -join ', ')
+            tunnel_ip = $device.tunnel_ip; wg_public_key = $device.wg_public_key; sshd = "$($sshd.Status)"
+            rustdesk = $script:laneState['RustDesk']; anydesk = $script:laneState['AnyDesk']; docker = $script:laneState['Docker']; remote_password = $password
+            adopt = "hub/cf-device adopt $($device.name) $($device.wg_public_key) $("$($device.tunnel_ip)".Split('.')[-1]) --run"; log = $log
+        }
+        $body = Protect-Report ([Text.Encoding]::UTF8.GetBytes(($report | ConvertTo-Json -Compress))) $script:ReportN
+        Invoke-RestMethod $ReportUrl -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 30 | Out-Null
+        Write-InstallLog "Report sent, encrypted, to the support operator ($Stage)."
+    } catch { Write-InstallLog "WARNING report not sent, copy the lines above to the operator instead: $($_.Exception.Message)" }
 }
 function Set-SshdText([string]$Text) {
     $directives = [ordered]@{PubkeyAuthentication = 'yes'; PasswordAuthentication = 'no'; PermitEmptyPasswords = 'no'; AllowTcpForwarding = 'no'; PermitTunnel = 'no'; GatewayPorts = 'no'}
@@ -457,6 +499,7 @@ try {
     $conf = Join-Path $env:ProgramData 'WireGuard\crowd.conf'
     $saved = Join-Path $root 'device.json'
     if ($Name -or $Octet) { Assert-LocalDeviceArgs $Name $Octet }
+    if ($AllowSshFrom -and $AllowSshFrom -notmatch '\A(10\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})|192\.168|172\.(1[6-9]|2[0-9]|3[01]))(\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){2}\z') { throw '-AllowSshFrom must be one private IPv4 address.' }
     $resolved = Resolve-Device $Id $Blob $Base $saved $Name $Octet
     $device = $resolved.Device
     $configBytes = Get-SignedBytes 'config.json' $Base $root
@@ -541,7 +584,14 @@ try {
         }
     } else { $script:laneState['Docker'] = 'Docker: skipped: feature disabled or -SkipDocker' }
     # After OpenSSH: installing it adds a firewall rule open to everyone, which this turns off.
-    Invoke-InstallStep 'Firewall rules' { Set-FleetFirewall $config.hub_tunnel_ip -Force }
+    Invoke-InstallStep 'Firewall rules' {
+        Set-FleetFirewall $config.hub_tunnel_ip -Force
+        if ($AllowSshFrom) {
+            Get-NetFirewallRule -Name 'CrowdFleet-SSH-LAN' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            New-NetFirewallRule -Name 'CrowdFleet-SSH-LAN' -DisplayName 'CrowdFleet-SSH-LAN' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -RemoteAddress $AllowSshFrom -Profile Any | Out-Null
+            Write-InstallLog "SSH also allowed from $AllowSshFrom (rule CrowdFleet-SSH-LAN)."
+        }
+    }
     $script:rdpState = 'skipped: feature disabled'
     Invoke-InstallStep 'Remote Desktop' {
         $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
@@ -598,6 +648,7 @@ try {
     }
     if ($dockerLane) {
         if (-not $device.id) { Write-PeerInstructions $device }
+        Send-Report 'ready, Docker still installing'
         Write-InstallLog 'This PC can be adopted now. Keep this window open: WSL2 and Docker are still installing.'
         Complete-InstallLane $dockerLane
     }
@@ -608,9 +659,11 @@ try {
     if ($script:failedSteps.Count) {
         Write-InstallLog "NOT FINISHED: $($script:failedSteps -join ', '). Everything else is set up. Run the same command again to retry; it keeps this PC's identity."
     }
+    Send-Report 'finished'
     if ($script:failedSteps.Count -or -not $script:agentReady) { $exitCode = 1 }
 } catch {
     Write-InstallLog "ERROR Installation failed: $($_.Exception.Message)"
+    if ($device) { Send-Report 'stopped early' }
     $exitCode = 1
 } finally {
     foreach ($lane in $script:lanes) { [void]$lane.Shell.BeginStop($null, $null) }

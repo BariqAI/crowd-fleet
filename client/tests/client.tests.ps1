@@ -42,6 +42,8 @@ try {
         Assert-Check (-not (Assert-CrowdSignature $sampleBytes 'invalid' $testKey.e $testKey.n)) "$label rejects malformed signature"
         $source = Get-Content $path -Raw
         foreach ($obsolete in @('10.223.', '51821', 'enroll', 'HMAC', 'config_signing_key', 'agent.version.json')) {
+            # The installer uses HMAC to protect reports it sends; signed downloads must never use it.
+            if ($obsolete -eq 'HMAC' -and $path -eq $installer) { continue }
             Assert-Check (-not $source.Contains($obsolete)) "$label has no $obsolete"
         }
         Assert-Check ($Base -eq 'https://fleet.bariq.ai') "$label defaults to GitHub Pages"
@@ -196,6 +198,15 @@ try {
     Assert-Check ($watch.Elapsed.TotalSeconds -lt 8) 'three 3-second lanes run at the same time'
     Assert-Check ((Test-Path (Join-Path $temp 'lane3')) -and $script:laneState['lane3'] -ceq 'lane3: done') 'lanes get installer functions and their variables'
     Assert-Check ($output.Contains('before') -and $output.Contains('ERROR bad: lane boom') -and ($script:failedSteps -join ',') -ceq 'bad' -and $script:lanes.Count -eq 0) 'a failed lane is reported with its output and does not stop the others'
+    if (-not $IsWindows) {
+        $sealed = Protect-Report ([Text.Encoding]::UTF8.GetBytes("{`"name`":`"caf$([char]0xe9)`"}")) $testKey.n
+        $env:INBOX_PEM = $keyFile
+        $opened = $sealed | python3 (Join-Path $repo 'hub/cf-inbox') --decrypt-stdin
+        Assert-Check (($opened | ConvertFrom-Json).name -ceq "caf$([char]0xe9)" -and -not $sealed.Contains('caf')) 'report opens only with the operator key'
+        $env:INBOX_PEM = $wrongFile
+        $opened = $sealed | python3 (Join-Path $repo 'hub/cf-inbox') --decrypt-stdin 2>$null
+        Assert-Check ($LASTEXITCODE -ne 0 -and -not $opened) 'report does not open with another key'
+    }
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"

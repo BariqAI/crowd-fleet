@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Read the encrypted install reports PCs send. Run on ftower.
+
+cf-inbox [name]        newest report per PC, or every report of one PC with its log
+cf-inbox --delete name remove one PC's reports
+Reports are NOT authenticated: anyone can send one. Check it is the PC you expect before adopting it."""
+import base64, hashlib, hmac, json, os, sys, urllib.parse, urllib.request
+from pathlib import Path
+from cryptography.hazmat.primitives import hashes, padding, serialization
+from cryptography.hazmat.primitives.asymmetric import padding as rsa_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+HOME = Path(os.environ.get('CROWD_HOME', Path.home() / '.config/crowd-fleet'))
+URL = os.environ.get('CROWD_INBOX', 'https://report.bariq.ai')
+
+
+def decrypt(raw, pem):
+    r = {k: base64.b64decode(v) for k, v in json.loads(raw).items() if k != 'v'}
+    oaep = rsa_padding.OAEP(rsa_padding.MGF1(hashes.SHA1()), hashes.SHA1(), None)
+    keys = serialization.load_pem_private_key(pem, None).decrypt(r['key'], oaep)
+    if not hmac.compare_digest(hmac.new(keys[32:], r['iv'] + r['data'], hashlib.sha256).digest(), r['mac']):
+        raise ValueError('report was altered')
+    d = Cipher(algorithms.AES(keys[:32]), modes.CBC(r['iv'])).decryptor()
+    u = padding.PKCS7(128).unpadder()
+    return json.loads(u.update(d.update(r['data']) + d.finalize()) + u.finalize())
+
+
+def call(path='', method='GET'):
+    token = (HOME / 'inbox-token').read_text().strip()
+    req = urllib.request.Request(f'{URL}/{urllib.parse.quote(path, safe="")}', method=method,
+                                 headers={'Authorization': f'Bearer {token}', 'User-Agent': 'cf-inbox'})
+    return urllib.request.urlopen(req, timeout=20).read().decode()
+
+
+def clean(value):
+    # Senders are untrusted: never let a report send escape codes to the terminal.
+    return ''.join(c if c.isprintable() or c == '\n' else ' ' for c in str(value))
+
+
+def main(args):
+    delete = '--delete' in args
+    names = [a for a in args if a != '--delete']
+    if len(names) > 1 or (delete and not names):
+        sys.exit(__doc__)
+    pem, seen = (HOME / 'inbox.pem').read_bytes(), set()
+    for key in sorted(json.loads(call()), reverse=True):
+        try:
+            report = decrypt(call(key), pem)
+            name = str(report['name'])
+        except Exception as error:
+            print(f'{clean(key)}: unreadable report ({type(error).__name__})')
+            continue
+        if (names and name != names[0]) or (not names and name in seen):
+            continue
+        seen.add(name)
+        if delete:
+            call(key, 'DELETE')
+            print('deleted', clean(key))
+            continue
+        print(f'== {clean(key.split("_")[0])}')
+        for field, value in report.items():
+            if field != 'log' or names:
+                print(f'{clean(field)}: {clean(value)}')
+    if not seen:
+        print('no matching reports')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--decrypt-stdin']:
+        print(json.dumps(decrypt(sys.stdin.read(), Path(os.environ['INBOX_PEM']).read_bytes())))
+    else:
+        main(sys.argv[1:])

@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y openssl
+      - run: sudo apt-get update && sudo apt-get install -y openssl python3-cryptography
       - run: |
           for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1; do
             pwsh -NoProfile -Command "\$e=\$null;\$t=\$null;[System.Management.Automation.Language.Parser]::ParseFile('$f',[ref]\$t,[ref]\$e) > \$null; if(\$e.Count){\$e|ForEach-Object{\$_.Message}; exit 1} else {'PARSE OK  $f'}"
@@ -61,7 +61,7 @@ jobs:
         shell: powershell
         run: |
           $PSVersionTable.PSVersion.ToString()
-          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE
+          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -AllowSshFrom 192.168.77.7
       - name: Check the installed machine
         shell: powershell
         run: |
@@ -78,6 +78,8 @@ jobs:
           Check ($tunnel -and $tunnel.Status -eq 'Running' -and $tunnel.StartType -eq 'Automatic') 'WireGuard tunnel service running and automatic'
           Check ((sc.exe qfailure 'WireGuardTunnel$crowd' | Out-String) -match 'RESTART') 'tunnel restarts on failure'
           foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
+          Check ((Get-NetFirewallRule -Name CrowdFleet-SSH-LAN | Get-NetFirewallAddressFilter).RemoteAddress -eq '192.168.77.7') 'LAN SSH only from the requested address'
+          Check ($log -match 'Report sent, encrypted' -and $log -notmatch 'WARNING report') 'encrypted report accepted'
           Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
           $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContinue
           Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
