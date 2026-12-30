@@ -61,6 +61,8 @@ def main(args):
         for field, value in report.items():
             if field != 'log' or names:
                 print(f'{clean(field)}: {clean(value)}')
+    if not seen:
+        print('no matching reports')
 
 
 if __name__ == '__main__':

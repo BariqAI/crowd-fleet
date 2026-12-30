@@ -42,6 +42,8 @@ try {
         Assert-Check (-not (Assert-CrowdSignature $sampleBytes 'invalid' $testKey.e $testKey.n)) "$label rejects malformed signature"
         $source = Get-Content $path -Raw
         foreach ($obsolete in @('10.223.', '51821', 'enroll', 'HMAC', 'config_signing_key', 'agent.version.json')) {
+            # The installer uses HMAC to protect reports it sends; signed downloads must never use it.
+            if ($obsolete -eq 'HMAC' -and $path -eq $installer) { continue }
             Assert-Check (-not $source.Contains($obsolete)) "$label has no $obsolete"
         }
         Assert-Check ($Base -eq 'https://fleet.bariq.ai') "$label defaults to GitHub Pages"
