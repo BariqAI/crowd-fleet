@@ -136,6 +136,7 @@ jobs:
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
     steps:
+      - uses: actions/checkout@v4
       - name: Masked remote password (public logs)
         shell: powershell
         run: |
