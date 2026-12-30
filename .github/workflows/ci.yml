@@ -51,6 +51,12 @@ jobs:
           Write-Output "::add-mask::$pw"
           New-Item C:\ProgramData\CrowdFleet -ItemType Directory -Force | Out-Null
           [IO.File]::WriteAllText('C:\ProgramData\CrowdFleet\remote-password.txt', $pw)
+      - name: Start from a broken OpenSSH folder (everyone can write)
+        shell: powershell
+        run: |
+          New-Item C:\ProgramData\ssh\logs -ItemType Directory -Force | Out-Null
+          icacls C:\ProgramData\ssh /grant '*S-1-5-11:(OI)(CI)F' /T
+          icacls C:\ProgramData\ssh\logs
       - name: Install exactly as pasted from the setup page (Windows PowerShell 5.1)
         shell: powershell
         run: |
@@ -100,5 +106,6 @@ jobs:
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
           $last = ($log -split "`n" | Select-String 'AnyDesk: ' | Select-Object -Last 1).Line
           $last
+          if (@($log -split "`n" | Select-String 'cf-device adopt ci-runner').Count -lt 2) { throw 'rerun did not print the adopt line again' }
           if ($last -notmatch 'AnyDesk: ID [0-9]{6,}') { throw 'rerun lost the AnyDesk ID' }
           'PASS rerun clean'
