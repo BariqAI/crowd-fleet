@@ -100,7 +100,7 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
         return ([IO.File]::ReadAllText($out)).Trim()
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
-function Protect-FleetPath([string]$Path) {
+function Protect-FleetPath([string]$Path, [switch]$UsersRead) {
     $acl = Get-Acl -LiteralPath $Path
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($rule) }
@@ -109,6 +109,10 @@ function Protect-FleetPath([string]$Path) {
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
         $identity = New-Object Security.Principal.SecurityIdentifier($sid)
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', $inherit, 'None', 'Allow')))
+    }
+    if ($UsersRead) {
+        $identity = New-Object Security.Principal.SecurityIdentifier('S-1-5-11')
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity, 'ReadAndExecute', $inherit, 'None', 'Allow')))
     }
     $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
     Set-Acl -LiteralPath $Path -AclObject $acl
@@ -140,6 +144,32 @@ function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
             if ($rule) { $rule | Remove-NetFirewallRule }
             New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress $HubIP -Profile Any | Out-Null
         }
+    }
+}
+function Repair-SshPermissions([string]$SshDir) {
+    # Some Windows builds of sshd refuse to start when others can write to these folders or read the host keys.
+    $logs = Join-Path $SshDir 'logs'
+    New-Item -ItemType Directory -Path $logs -Force | Out-Null
+    foreach ($dir in @($SshDir, $logs)) { Protect-FleetPath $dir -UsersRead }
+    foreach ($key in @(Get-ChildItem -LiteralPath $SshDir -Filter 'ssh_host_*_key')) { Protect-FleetPath $key.FullName }
+}
+function Start-SshServer {
+    try {
+        if ((Get-Service sshd).Status -eq 'Running') { Restart-Service sshd -ErrorAction Stop } else { Start-Service sshd -ErrorAction Stop }
+        Start-Sleep -Seconds 2
+        if ((Get-Service sshd).Status -ne 'Running') { throw 'sshd started and then stopped.' }
+    } catch {
+        $details = @($_.Exception.Message)
+        foreach ($log in @('OpenSSH/Admin', 'OpenSSH/Operational')) {
+            $details += @(Get-WinEvent -LogName $log -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object { "[$log] $($_.Message)" })
+        }
+        throw ($details -join "`n  ")
+    }
+}
+function Invoke-InstallStep([string]$StepName, [scriptblock]$StepAction) {
+    try { & $StepAction } catch {
+        $script:failedSteps += $StepName
+        Write-InstallLog "ERROR ${StepName}: $($_.Exception.Message)"
     }
 }
 function Set-SshdText([string]$Text) {
@@ -253,7 +283,7 @@ function Save-Device([string]$Path, [byte[]]$Bytes) {
 function Write-PeerInstructions($Device) {
     $octet = $Device.tunnel_ip.Split('.')[-1]
     $entry = "$($Device.name):$($Device.wg_public_key):$octet"
-    Write-InstallLog "---- the hub does not know this PC yet ----`nrun on ftower:  hub/cf-device adopt $($Device.name) $($Device.wg_public_key) $octet --run`nSUPPORT_WG_PEERS entry: $entry"
+    Write-InstallLog "---- if the hub does not know this PC yet ----`nrun on ftower:  hub/cf-device adopt $($Device.name) $($Device.wg_public_key) $octet --run`nSUPPORT_WG_PEERS entry: $entry"
     try { Set-Clipboard -Value $entry -ErrorAction Stop } catch { }
 }
 function Write-InstallLog([string]$Message) {
@@ -373,6 +403,7 @@ $ConfirmPreference = 'None'
 $script:logging = $false
 $script:scratch = $null
 $exitCode = 0
+$script:failedSteps = @()
 try {
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -407,68 +438,75 @@ try {
     Save-Device $saved $resolved.Bytes
     $script:logging = $true
     Write-InstallLog 'Device and signed config validated; applying installation.'
-    $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
-    if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
-    $sshDir = Join-Path $env:ProgramData 'ssh'
-    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
-    $keys = Join-Path $sshDir 'administrators_authorized_keys'
-    Write-Utf8 $keys (($config.ssh_authorized_keys -join "`r`n") + "`r`n")
-    Protect-FleetPath $keys
-    $sshdConfig = Join-Path $sshDir 'sshd_config'
-    $sshd = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
-    $default = Join-Path (Split-Path -Parent $sshd) 'sshd_config_default'
-    $text = ''
-    if (Test-Path $sshdConfig) { $text = Get-Content $sshdConfig -Raw } elseif (Test-Path $default) { $text = Get-Content $default -Raw }
-    $keygen = Join-Path (Split-Path -Parent $sshd) 'ssh-keygen.exe'
-    if (-not (Test-Path $keygen)) { Add-WindowsCapability -Online -Name 'OpenSSH.Client~~~~0.0.1.0' | Out-Null }
-    Invoke-Native $keygen @('-A') | Out-Null
-    Write-Utf8 $sshdConfig (Set-SshdText $text)
-    try { Invoke-Native $sshd @('-t', '-f', $sshdConfig) | Out-Null }
-    catch { Write-Utf8 $sshdConfig $text; throw 'sshd.exe -t failed; previous configuration restored.' }
-    New-Item 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-    New-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
-    Set-Service sshd -StartupType Automatic
-    if ((Get-Service sshd).Status -eq 'Running') { Restart-Service sshd } else { Start-Service sshd }
-    if (Get-Service ssh-agent -ErrorAction SilentlyContinue) { Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent }
-    $wireguard = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
-    if (-not (Test-Path $wireguard)) {
-        try {
-            Invoke-Native winget.exe @('install', '--id', 'WireGuard.WireGuard', '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') | Out-Null
-        } catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }
+    Invoke-InstallStep 'OpenSSH Server' {
+        $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
+        if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' | Out-Null }
+        $sshDir = Join-Path $env:ProgramData 'ssh'
+        New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+        $keys = Join-Path $sshDir 'administrators_authorized_keys'
+        Write-Utf8 $keys (($config.ssh_authorized_keys -join "`r`n") + "`r`n")
+        Protect-FleetPath $keys
+        $sshdConfig = Join-Path $sshDir 'sshd_config'
+        $sshd = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
+        $default = Join-Path (Split-Path -Parent $sshd) 'sshd_config_default'
+        $text = ''
+        if (Test-Path $sshdConfig) { $text = Get-Content $sshdConfig -Raw } elseif (Test-Path $default) { $text = Get-Content $default -Raw }
+        $keygen = Join-Path (Split-Path -Parent $sshd) 'ssh-keygen.exe'
+        if (-not (Test-Path $keygen)) { Add-WindowsCapability -Online -Name 'OpenSSH.Client~~~~0.0.1.0' | Out-Null }
+        Invoke-Native $keygen @('-A') | Out-Null
+        Write-Utf8 $sshdConfig (Set-SshdText $text)
+        Repair-SshPermissions $sshDir
+        try { Invoke-Native $sshd @('-t', '-f', $sshdConfig) | Out-Null }
+        catch { Write-Utf8 $sshdConfig $text; throw 'sshd.exe -t failed; previous configuration restored.' }
+        New-Item 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+        New-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
+        Set-Service sshd -StartupType Automatic
+        Start-SshServer
+        if (Get-Service ssh-agent -ErrorAction SilentlyContinue) { Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent }
+    }
+    Invoke-InstallStep 'WireGuard tunnel' {
+        $wireguard = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
         if (-not (Test-Path $wireguard)) {
-            $msi = Join-Path $root 'wireguard.msi'
             try {
-                $msi = Get-WireGuardMsi $root
-                $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
-                if ($process.ExitCode -notin @(0, 3010)) { throw "Windows Installer failed (exit $($process.ExitCode))." }
-                if ($process.ExitCode -eq 3010) { Write-InstallLog 'WireGuard requests a reboot; no reboot performed.' }
-            } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
+                Invoke-Native winget.exe @('install', '--id', 'WireGuard.WireGuard', '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') | Out-Null
+            } catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }
+            if (-not (Test-Path $wireguard)) {
+                $msi = Join-Path $root 'wireguard.msi'
+                try {
+                    $msi = Get-WireGuardMsi $root
+                    $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
+                    if ($process.ExitCode -notin @(0, 3010)) { throw "Windows Installer failed (exit $($process.ExitCode))." }
+                    if ($process.ExitCode -eq 3010) { Write-InstallLog 'WireGuard requests a reboot; no reboot performed.' }
+                } finally { if (Test-Path $msi) { Remove-Item -LiteralPath $msi -Force } }
+            }
+            if (-not (Test-Path $wireguard)) { throw 'WireGuard installation failed.' }
         }
-        if (-not (Test-Path $wireguard)) { throw 'WireGuard installation failed.' }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $conf) -Force | Out-Null
+        if (-not (Test-Path $conf)) { Write-Utf8 $conf '' }
+        Protect-FleetPath $conf
+        Write-Utf8 $conf $tunnel
+        $service = 'WireGuardTunnel$crowd'
+        if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Invoke-Program $wireguard @('/installtunnelservice', $conf) | Out-Null }
+        Set-Service $service -StartupType Automatic
+        # Windows itself restarts a tunnel that exited; WireGuard for Windows does not retry a failed start.
+        Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
+        if ((Get-Service $service).Status -eq 'Running') { Restart-Service $service } else { Start-Service $service }
     }
-    New-Item -ItemType Directory -Path (Split-Path -Parent $conf) -Force | Out-Null
-    if (-not (Test-Path $conf)) { Write-Utf8 $conf '' }
-    Protect-FleetPath $conf
-    Write-Utf8 $conf $tunnel
-    $service = 'WireGuardTunnel$crowd'
-    if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Invoke-Program $wireguard @('/installtunnelservice', $conf) | Out-Null }
-    Set-Service $service -StartupType Automatic
-    # Windows itself restarts a tunnel that exited; WireGuard for Windows does not retry a failed start.
-    Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
-    if ((Get-Service $service).Status -eq 'Running') { Restart-Service $service } else { Start-Service $service }
-    Set-FleetFirewall $config.hub_tunnel_ip -Force
-    $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
-    $rdpSupported = $edition -match '^(Professional|Enterprise|Education|IoTEnterprise|Server)'
-    $rdpState = 'skipped: feature disabled'
-    if (-not $rdpSupported) { $rdpState = "skipped: Windows Home/edition $edition cannot host RDP" }
-    elseif ($config.features.rdp) {
-        New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -PropertyType DWord -Value 0 -Force | Out-Null
-        $rdp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
-        New-ItemProperty $rdp -Name UserAuthentication -PropertyType DWord -Value 1 -Force | Out-Null
-        New-ItemProperty $rdp -Name SecurityLayer -PropertyType DWord -Value 2 -Force | Out-Null
-        $rdpState = 'enabled with NLA, hub-only firewall rules'
+    Invoke-InstallStep 'Firewall rules' { Set-FleetFirewall $config.hub_tunnel_ip -Force }
+    $script:rdpState = 'skipped: feature disabled'
+    Invoke-InstallStep 'Remote Desktop' {
+        $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
+        $rdpSupported = $edition -match '^(Professional|Enterprise|Education|IoTEnterprise|Server)'
+        if (-not $rdpSupported) { $script:rdpState = "skipped: Windows Home/edition $edition cannot host RDP" }
+        elseif ($config.features.rdp) {
+            New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -PropertyType DWord -Value 0 -Force | Out-Null
+            $rdp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+            New-ItemProperty $rdp -Name UserAuthentication -PropertyType DWord -Value 1 -Force | Out-Null
+            New-ItemProperty $rdp -Name SecurityLayer -PropertyType DWord -Value 2 -Force | Out-Null
+            $script:rdpState = 'enabled with NLA, hub-only firewall rules'
+        }
     }
-    Write-InstallLog "RDP: $rdpState"
+    Write-InstallLog "RDP: $script:rdpState"
     $virtualState = 'skipped: -SkipDocker'
     $dockerState = 'skipped: feature disabled or -SkipDocker'
     if ($config.features.docker -and -not $SkipDocker) {
@@ -486,43 +524,51 @@ try {
     Write-InstallLog "AnyDesk: $anydeskState"
     # A sleeping PC cannot be reached; on battery Windows keeps its own settings.
     foreach ($setting in @('standby-timeout-ac', 'hibernate-timeout-ac')) { try { Invoke-Native powercfg.exe @('/change', $setting, '0') | Out-Null } catch { Write-InstallLog "WARNING powercfg $setting failed." } }
-    [IO.File]::WriteAllBytes((Join-Path $root 'config.json'), $configBytes)
-    Write-Utf8 (Join-Path $root 'config.version') ([string]$config.version)
-    $agent = Join-Path $root 'agent.ps1'
-    $agentReady = $false
-    try {
-        $agentBytes = Get-SignedBytes 'agent.ps1' $Base $root
-        if ($Force -or -not (Test-Path $agent) -or [Convert]::ToBase64String($agentBytes) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($agent))) { [IO.File]::WriteAllBytes($agent, $agentBytes) }
-        $agentReady = $true
-    } catch { Write-InstallLog "ERROR Agent installation: $($_.Exception.Message)" }
-    if ($agentReady) {
-        $action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $agent + '" -Base "' + $Base + '"')
-        # At boot the network is often not up yet and WireGuard for Windows resolves the endpoint only once,
-        # so the startup trigger retries every 2 minutes for half an hour; the hourly trigger carries updates.
-        $startup = New-ScheduledTaskTrigger -AtStartup
-        $startup.Delay = 'PT20S'
-        $startup.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Minutes 30)).Repetition
-        $triggers = @($startup, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 1)))
-        $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName 'CrowdFleet-Agent' -Action $action -Trigger $triggers -Principal $taskPrincipal -Settings $settings -Force | Out-Null
+    $script:agentReady = $false
+    Invoke-InstallStep 'Self-repair agent' {
+        [IO.File]::WriteAllBytes((Join-Path $root 'config.json'), $configBytes)
+        Write-Utf8 (Join-Path $root 'config.version') ([string]$config.version)
+        $agent = Join-Path $root 'agent.ps1'
+        try {
+            $agentBytes = Get-SignedBytes 'agent.ps1' $Base $root
+            if ($Force -or -not (Test-Path $agent) -or [Convert]::ToBase64String($agentBytes) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($agent))) { [IO.File]::WriteAllBytes($agent, $agentBytes) }
+            $script:agentReady = $true
+        } catch { $script:failedSteps += 'Self-repair agent'; Write-InstallLog "ERROR Agent installation: $($_.Exception.Message)" }
+        if ($script:agentReady) {
+            $action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $agent + '" -Base "' + $Base + '"')
+            # At boot the network is often not up yet and WireGuard for Windows resolves the endpoint only once,
+            # so the startup trigger retries every 2 minutes for half an hour; the hourly trigger carries updates.
+            $startup = New-ScheduledTaskTrigger -AtStartup
+            $startup.Delay = 'PT20S'
+            $startup.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Minutes 30)).Repetition
+            $triggers = @($startup, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 1)))
+            $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName 'CrowdFleet-Agent' -Action $action -Trigger $triggers -Principal $taskPrincipal -Settings $settings -Force | Out-Null
+        }
     }
-    $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
-    if ($DisableUAC) {
-        foreach ($name in @('EnableLUA', 'ConsentPromptBehaviorAdmin', 'PromptOnSecureDesktop')) { New-ItemProperty $policy -Name $name -PropertyType DWord -Value 0 -Force | Out-Null }
-        Write-InstallLog 'WARNING: UAC DISABLED BY REQUEST. Reboot required; no reboot performed.'
-    } else { Write-InstallLog "UAC unchanged; EnableLUA=$((Get-ItemProperty $policy).EnableLUA)." }
-    if ($DisableFirewall) {
-        Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
-        Write-InstallLog 'WARNING: FIREWALL DISABLED FOR DOMAIN, PUBLIC AND PRIVATE BY EXPLICIT REQUEST.'
-    } else {
-        Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
-        Write-InstallLog 'Firewall ON for Domain, Public and Private; access restricted to the hub.'
+    Invoke-InstallStep 'UAC and firewall state' {
+        $policy = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+        if ($DisableUAC) {
+            foreach ($name in @('EnableLUA', 'ConsentPromptBehaviorAdmin', 'PromptOnSecureDesktop')) { New-ItemProperty $policy -Name $name -PropertyType DWord -Value 0 -Force | Out-Null }
+            Write-InstallLog 'WARNING: UAC DISABLED BY REQUEST. Reboot required; no reboot performed.'
+        } else { Write-InstallLog "UAC unchanged; EnableLUA=$((Get-ItemProperty $policy).EnableLUA)." }
+        if ($DisableFirewall) {
+            Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
+            Write-InstallLog 'WARNING: FIREWALL DISABLED FOR DOMAIN, PUBLIC AND PRIVATE BY EXPLICIT REQUEST.'
+        } else {
+            Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+            Write-InstallLog 'Firewall ON for Domain, Public and Private; access restricted to the hub.'
+        }
     }
     $tunnelIP = [regex]::Match($tunnel, '(?m)^Address = ([^/]+)/32').Groups[1].Value
-    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $agentReady)`nRDP: $rdpState`nDocker: $dockerState`nRustDesk: $rustdeskState`nAnyDesk: $anydeskState`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
-    if ($resolved.Generated) { Write-PeerInstructions $device }
-    if (-not $agentReady) { $exitCode = 1 }
+    Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $script:agentReady)`nRDP: $script:rdpState`nDocker: $dockerState`nRustDesk: $rustdeskState`nAnyDesk: $anydeskState`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
+    # Locally generated identities have no id; print on every run so a resumed install can still be adopted.
+    if (-not $device.id) { Write-PeerInstructions $device }
+    if ($script:failedSteps.Count) {
+        Write-InstallLog "NOT FINISHED: $($script:failedSteps -join ', '). Everything else is set up. Run the same command again to retry; it keeps this PC's identity."
+    }
+    if ($script:failedSteps.Count -or -not $script:agentReady) { $exitCode = 1 }
 } catch {
     Write-InstallLog "ERROR Installation failed: $($_.Exception.Message)"
     $exitCode = 1

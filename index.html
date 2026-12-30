@@ -30,7 +30,7 @@
 <body>
 <main>
   <h1>crowd-fleet setup</h1>
-  <p class="lead">Sets up remote support for this Windows PC. It runs once, needs no further input, and you can undo it later.</p>
+  <p class="lead">Sets up remote support for this Windows PC. It needs no further input, and you can undo it later. If something fails it carries on with the rest; run the same command again to retry.</p>
   <ol>
     <li>
       <strong>Name this PC.</strong>
@@ -47,11 +47,12 @@
     <li>
       <strong>Copy this command, paste it in that window, and press Enter.</strong>
       <div class="cmd"><pre id="cmd"></pre><button id="copy" disabled>Copy</button></div>
+      <p class="note">If it ends with <kbd>NOT FINISHED</kbd>, paste the same command again: it repairs what failed and keeps this PC's name and key. Details are in <kbd>C:\ProgramData\CrowdFleet\install.log</kbd>.</p>
     </li>
     <li>
       <strong>Finish on ftower.</strong>
       At the end it prints a line starting with <kbd>hub/cf-device adopt</kbd> and copies the peer entry to the clipboard. Run that line on ftower. The PC connects by itself within two minutes.
-      <p class="note">Installs OpenSSH, WireGuard, Remote Desktop (Pro editions), RustDesk and AnyDesk (IDs and password shown at the end), WSL2 and Docker Desktop, plus an hourly self-repair task. Turns off sleep on AC power. Reboot once afterwards so WSL2 and Docker can finish. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/BariqAI/crowd-fleet">github.com/BariqAI/crowd-fleet</a>.</p>
+      <p class="note">Installs OpenSSH Server, WireGuard, Remote Desktop (Pro editions), RustDesk and AnyDesk (IDs and password shown at the end), WSL2 and Docker Desktop, plus an hourly self-repair task. Turns off sleep on AC power. Reboot once afterwards so WSL2 and Docker can finish. The firewall stays on and only the support hub can reach SSH and Remote Desktop. Source: <a href="https://github.com/BariqAI/crowd-fleet">github.com/BariqAI/crowd-fleet</a>.</p>
     </li>
   </ol>
 </main>

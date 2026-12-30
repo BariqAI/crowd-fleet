@@ -184,6 +184,10 @@ try {
         & $shell -NoProfile -File $installer -Name test-pc -Octet 101 *> $null
         Assert-Check ($LASTEXITCODE -eq 1) 'file mode still exits 1 on failure'
     }
+    . $installer
+    $script:failedSteps = @(); $script:logging = $false
+    $output = @(Invoke-InstallStep 'broken' { throw 'boom' }; Invoke-InstallStep 'next' { 'next ran' }) -join "`n"
+    Assert-Check ($output.Contains('ERROR broken: boom') -and $output.Contains('next ran') -and ($script:failedSteps -join ',') -ceq 'broken') 'a failed install step is recorded and the next one still runs'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
