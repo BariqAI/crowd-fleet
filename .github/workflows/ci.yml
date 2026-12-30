@@ -161,8 +161,9 @@ jobs:
           $PSVersionTable.PSVersion.ToString()
           Set-ExecutionPolicy Bypass -Scope Process -Force
           [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-          $extra = @()
-          if ('${{ matrix.scenario }}' -eq 'openssh-msi') { $extra += @('-OpenSSHSource','msi') }
+          # Splat a HASHTABLE: an array splats positionally and '-OpenSSHSource' would land in $Id.
+          $extra = @{ OpenSSHSource = 'auto' }
+          if ('${{ matrix.scenario }}' -eq 'openssh-msi') { $extra.OpenSSHSource = 'msi' }
           & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker @extra
       - name: Verify full control
         shell: pwsh

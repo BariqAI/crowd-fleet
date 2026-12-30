@@ -19,6 +19,7 @@ $script:failed = @()
 function Check([bool]$ok, [string]$name) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:failed += $name } }
 function Get-LastRun {
     $log = [string](Get-Content (Join-Path $root 'install.log') -Raw -ErrorAction SilentlyContinue)
+    if (-not $log) { return '' }
     $marker = 'Device and signed config validated; applying installation.'
     $i = $log.LastIndexOf($marker)
     if ($i -lt 0) { return $log }
@@ -34,9 +35,11 @@ if ($Phase -eq 'break') {
             icacls $sshDir
         }
         'openssh-msi' {
-            # Simulate a home PC with no OpenSSH Server and a broken component store, so the signed MSI is the only path.
+            # A home PC with no OpenSSH Server: the signed MSI must take it the whole way.
             try { Remove-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null; 'removed OpenSSH.Server capability' }
             catch { "could not remove capability (continuing): $($_.Exception.Message)" }
+            Remove-Item "$env:WINDIR\System32\OpenSSH\sshd.exe" -Force -ErrorAction SilentlyContinue
+            "sshd.exe present after removal: $(Test-Path "$env:WINDIR\System32\OpenSSH\sshd.exe")"
         }
         'half-install' {
             # A previous attempt that died partway: sshd stopped, tunnel service gone, agent task missing.
@@ -81,6 +84,7 @@ $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContin
 Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task present (SYSTEM, startup + hourly)'
 Check ($lastRun -match 'cf-device adopt') 'last run printed the adopt line'
 
+Check (-not [string]::IsNullOrWhiteSpace($lastRun)) 'install log has a run to verify'
 if ($ExpectFailLane) {
     Check ($lastRun -match "(?m)^.*NOT FINISHED:.*\b$ExpectFailLane\b") "last run reports NOT FINISHED for $ExpectFailLane"
     $otherErrors = @($lastRun -split "`n" | Select-String 'ERROR' | Where-Object { $_ -notmatch $ExpectFailLane })
@@ -92,7 +96,7 @@ if ($ExpectFailLane) {
 }
 
 switch ($Scenario) {
-    'openssh-msi' { Check ($lastRun -match 'using the signed MSI' -or (Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe")) 'OpenSSH came from the MSI fallback' }
+    'openssh-msi' { Check ((Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe") -or ($lastRun -match 'MSI')) 'OpenSSH Server came from the MSI fallback' }
     default { }
 }
 

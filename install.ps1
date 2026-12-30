@@ -326,7 +326,7 @@ function Resolve-Device([string]$Id, [string]$Blob, [string]$Base, [string]$Save
     $generated = $false
     if ($Id) {
         # only when a host serving d/ exists
-        if ($Id -notmatch '\A[a-zA-Z0-9_-]+\z') { throw 'Invalid -Id.' }
+        if ($Id -notmatch '\A[a-zA-Z0-9_-]+\z') { throw "Invalid -Id '$Id'. Pass parameters by name, e.g. -OpenSSHSource msi (splat a hashtable, not an array)." }
         try { $bytes = Get-DownloadBytes ($Base.TrimEnd('/') + '/d/' + $Id + '.json') }
         catch { throw "Device fetch from primary failed ($($_.Exception.GetType().Name)); no fallback is permitted." }
     } elseif ($Blob) {
@@ -508,11 +508,11 @@ function Install-AnyDesk([string]$Password) {
         Set-Service AnyDesk -StartupType Automatic
         if ((Get-Service AnyDesk).Status -ne 'Running') { Start-Service AnyDesk -ErrorAction SilentlyContinue }
     }
-    [void](Wait-Until { (Get-Service AnyDesk -ErrorAction SilentlyContinue).Status -eq 'Running' } 60)
-    $note = ' (WARNING password not set after retries)'
-    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+    $serviceUp = Wait-Until { (Get-Service AnyDesk -ErrorAction SilentlyContinue).Status -eq 'Running' } 45
+    $note = if ($serviceUp) { ' (WARNING password not set after retries)' } else { ' (WARNING password not set: AnyDesk service did not start)' }
+    for ($attempt = 0; $attempt -lt 3 -and $serviceUp; $attempt++) {
         try { Invoke-Program $exe @('--set-password') $Password | Out-Null; $note = ''; break }
-        catch { Start-Sleep -Seconds 5 }
+        catch { Start-Sleep -Seconds 3 }
     }
     $script:anydeskId = ''
     [void](Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
@@ -614,6 +614,16 @@ try {
         Protect-FleetPath $conf
         Write-Utf8 $conf $tunnel
         $service = 'WireGuardTunnel$crowd'
+        # A service deleted while something still holds a handle stays 'marked for deletion' and refuses every
+        # change until the last handle closes. Wait that out instead of failing the lane.
+        foreach ($i in 1..15) {
+            $tombstone = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue |
+                Where-Object { $_.PSChildName -eq $service -and (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DeleteFlag -eq 1 }
+            if (-not $tombstone) { break }
+            if ($i -eq 1) { Write-InstallLog 'WireGuard service is marked for deletion from an earlier run; waiting for Windows to release it.' }
+            Get-Process -Name 'wireguard','wg' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
         if (-not (Get-Service $service -ErrorAction SilentlyContinue)) { Invoke-Program $wireguard @('/installtunnelservice', $conf) | Out-Null }
         Set-Service $service -StartupType Automatic
         # Windows itself restarts a tunnel that exited; WireGuard for Windows does not retry a failed start.
