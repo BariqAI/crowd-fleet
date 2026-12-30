@@ -99,6 +99,7 @@ jobs:
       - name: Rerun from a file (idempotent, exit code 0)
         shell: powershell
         run: |
+          $before = @(Select-String 'cf-device adopt ci-runner' C:\ProgramData\CrowdFleet\install.log).Count
           (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
           powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
@@ -106,6 +107,6 @@ jobs:
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
           $last = ($log -split "`n" | Select-String 'AnyDesk: ' | Select-Object -Last 1).Line
           $last
-          if (@($log -split "`n" | Select-String 'cf-device adopt ci-runner').Count -lt 2) { throw 'rerun did not print the adopt line again' }
+          if (@($log -split "`n" | Select-String 'cf-device adopt ci-runner').Count -le $before) { throw 'rerun did not print the adopt line again' }
           if ($last -notmatch 'AnyDesk: ID [0-9]{6,}') { throw 'rerun lost the AnyDesk ID' }
           'PASS rerun clean'
