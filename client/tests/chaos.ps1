@@ -128,7 +128,10 @@ if ($Scenario -eq 'localized-admin') {
         [IO.File]::WriteAllLines($test, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
         $o = & $runningSshd -T -f $test -C "user=$admin,host=x,addr=127.0.0.1" 2>&1
         $text = ($o | Out-String)
-        if ($LASTEXITCODE -ne 0 -or $text -notmatch '(?m)^authorizedkeysfile ') { throw "sshd -T failed (exit $LASTEXITCODE): $($text.Trim())" }
+        if ($LASTEXITCODE -ne 0 -or $text -notmatch '(?m)^authorizedkeysfile ') {
+            $bytes = [IO.File]::ReadAllBytes($test)
+            throw "sshd -T failed (exit $LASTEXITCODE): $($text.Trim()) || file=$test bytes=$($bytes.Length) head=$((($bytes[0..([Math]::Min(47,$bytes.Length-1))]) | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')"
+        }
         (($text -split "`n" | Select-String '^authorizedkeysfile ' | Select-Object -First 1).Line)
     }
     $base = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/other_keys')
