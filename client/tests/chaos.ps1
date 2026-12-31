@@ -125,7 +125,6 @@ if ($Scenario -eq 'localized-admin') {
     $hostKey = Join-Path $sshDir 'ssh_host_ed25519_key'
     $admin = $env:COMPUTERNAME + '\' + $env:USERNAME
     $effectiveKeyFile = { param([string[]]$lines)
-        Write-Host ("DIAG lines: type=" + $lines.GetType().FullName + " count=" + $lines.Count + " | base: type=" + $base.GetType().FullName + " count=" + $base.Count + " | hostKey: type=" + $hostKey.GetType().FullName + " | bySid: type=" + $bySid.GetType().FullName)
         [IO.File]::WriteAllLines($test, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
         $o = & $runningSshd -T -f $test -C "user=$admin,host=x,addr=127.0.0.1" 2>&1
         $text = ($o | Out-String)
@@ -135,12 +134,14 @@ if ($Scenario -eq 'localized-admin') {
         }
         (($text -split "`n" | Select-String '^authorizedkeysfile ' | Select-Object -First 1).Line)
     }
-    $base = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/other_keys')
-    $notMember = & $effectiveKeyFile ($base + @('Match Group NoSuchGroupXYZ', '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
+    # NOT '$base': the param block declares [string]$Base and PowerShell names are case-insensitive, so $base
+    # would assign into that typed parameter and coerce the array to one joined string.
+    $commonLines = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/other_keys')
+    $notMember = & $effectiveKeyFile ($commonLines + @('Match Group NoSuchGroupXYZ', '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
     Check ($notMember -match 'other_keys') "Match Group with a group the admin is NOT in does not apply ($notMember)"
     # Positive case: the admin's REAL group, named by whatever THIS Windows calls it (localized on non-English
     # installs). The same group by a different spelling must not match: sshd compares names, not SIDs.
-    $member = & $effectiveKeyFile ($base + @("Match Group $bySid", '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
+    $member = & $effectiveKeyFile ($commonLines + @("Match Group $bySid", '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
     Check ($member -match 'administrators_authorized_keys') "Match Group with the admin group's real local name '$bySid' applies to the admin ($member)"
     Remove-Item $test -Force -ErrorAction SilentlyContinue
 }
