@@ -277,7 +277,7 @@ function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
         Get-DownloadFile "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$tag/OpenSSH-$architecture-v$version.msi" $msi
         # Print the real signer so a pattern mismatch on some Windows locale is diagnosable from the report.
         $signer = (Get-AuthenticodeSignature $msi).SignerCertificate.Subject
-        Write-InstallLog "OpenSSH MSI signer: $signer"
+        Write-InstallLog "OpenSSH MSI signer: ${signer}"
         Assert-Publisher $msi 'O=Microsoft Corporation'
         $code = Invoke-MsiExec @('/i', ('"' + $msi + '"'), '/qn', '/norestart') -Retry
         if ($code -notin @(0, 3010)) { throw "OpenSSH MSI failed (exit $code)." }

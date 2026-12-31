@@ -228,6 +228,16 @@ try {
     Assert-Check ($installerText.Contains("'Global\CrowdFleet-MsiExec'") -and $installerText.Contains('-ne 1618')) 'the guard uses a named mutex and retries 1618'
     Assert-Check (([regex]::Matches($installerText, 'Invoke-MsiExec @\(').Count) -eq 3) 'all three msiexec call sites use the guard'
     Assert-Check (([regex]::Matches($installerText, 'Invoke-MsiExec @\([^\r\n]*\) -Retry').Count) -eq 2) 'both real installs retry on a busy installer; the read-only extraction does not'
+    # PowerShell parses "$name: " inside a double-quoted string as a scoped/drive variable, not a label.
+    # One such diagnostic line broke the OpenSSH lane on every Windows in chaos run 52769162322.
+    foreach ($file in @($installer, $agent, (Join-Path $repo 'client/tests/chaos.ps1'))) {
+        $text = Get-Content $file -Raw
+        $bombs = [regex]::Matches($text, '\$[A-Za-z_][A-Za-z0-9_]*:(\s|$)') | ForEach-Object { $_.Value.Trim() } | Where-Object { $_ -notmatch '^\$(env|script|global|local|using|PSScriptRoot|PSCommandPath|PSCmdlet|_):' }
+        Assert-Check (@($bombs).Count -eq 0) "$([IO.Path]::GetFileName($file)) has no `"`$var: `" scoped-variable trap in strings ($(@($bombs) -join ' '))"
+    }
+    # and the real behaviour, not just the pattern: a label ending in a colon must survive.
+    $signer = 'O=Example Corp'; $label = "OpenSSH MSI signer: ${signer}"
+    Assert-Check ($label -ceq 'OpenSSH MSI signer: O=Example Corp') 'a diagnostic label ending in a colon renders its variable'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
