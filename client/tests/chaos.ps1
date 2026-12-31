@@ -125,6 +125,7 @@ if ($Scenario -eq 'localized-admin') {
     $hostKey = Join-Path $sshDir 'ssh_host_ed25519_key'
     $admin = $env:COMPUTERNAME + '\' + $env:USERNAME
     $effectiveKeyFile = { param([string[]]$lines)
+        Write-Host ("DIAG lines.Count=" + $lines.Count + " line0=[" + $lines[0] + "] | base.Count=" + $base.Count + " | base[0]=[" + $base[0] + "]")
         [IO.File]::WriteAllLines($test, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
         $o = & $runningSshd -T -f $test -C "user=$admin,host=x,addr=127.0.0.1" 2>&1
         $text = ($o | Out-String)
