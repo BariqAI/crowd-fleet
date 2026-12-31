@@ -201,6 +201,7 @@ function Complete-InstallLane($Lane) {
         $script:failedSteps += $Lane.Name
         $script:laneState[$Lane.Name] = "$($Lane.Name): FAILED"
         Write-InstallLog "ERROR $($Lane.Name): $($failure.Message)"
+        foreach ($pos in @($failure.PSInvocationInfo.PositionMessage, $failure.ScriptStackTrace)) { if ($pos) { Write-InstallLog "  at $pos" } }
     } elseif ($lines.Count) { $script:laneState[$Lane.Name] = $lines[-1] }
     $Lane.Shell.Dispose()
     $script:lanes = @($script:lanes | Where-Object { $_ -ne $Lane })
