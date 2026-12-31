@@ -110,7 +110,7 @@ switch ($Scenario) {
         Check ($lastRun -match 'OpenSSH Server: installed from the signed MSI into') 'the installer logged that OpenSSH came from the signed MSI'
         Check ($lastRun -notmatch 'OpenSSH Server: using the Windows capability') 'the capability path was not used'
         Check (Test-Path "$env:ProgramFiles\OpenSSH\sshd.exe") 'sshd.exe exists in the MSI install folder'
-        Check ($lastRun -match 'OpenSSH MSI signer: O=Microsoft Corporation') 'the MSI signer matched the expected publisher'
+        Check ($lastRun -match 'OpenSSH MSI signer: [^\r\n]*\bO=Microsoft Corporation\b') 'the MSI signer is Microsoft Corporation (O= field)'
     }
     default { }
 }
