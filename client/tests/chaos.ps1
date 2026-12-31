@@ -127,7 +127,9 @@ if ($Scenario -eq 'localized-admin') {
     $effectiveKeyFile = { param([string[]]$lines)
         [IO.File]::WriteAllLines($test, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
         $o = & $runningSshd -T -f $test -C "user=$admin,host=x,addr=127.0.0.1" 2>&1
-        (($o | Out-String) -split "`n" | Select-String '^authorizedkeysfile ' | Select-Object -First 1).Line
+        $text = ($o | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $text -notmatch '(?m)^authorizedkeysfile ') { throw "sshd -T failed (exit $LASTEXITCODE): $($text.Trim())" }
+        (($text -split "`n" | Select-String '^authorizedkeysfile ' | Select-Object -First 1).Line)
     }
     $base = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/other_keys')
     $notMember = & $effectiveKeyFile ($base + @('Match Group NoSuchGroupXYZ', '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
