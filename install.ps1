@@ -186,7 +186,7 @@ function Start-InstallLane([string]$LaneName, [hashtable]$LaneVariables, [script
         $state.Variables.Add((New-Object Management.Automation.Runspaces.SessionStateVariableEntry($key, $LaneVariables[$key], '')))
     }
     $shell = [powershell]::Create($state)
-    [void]$shell.AddScript("`$ErrorActionPreference = 'Stop'; `$ConfirmPreference = 'None'; `$ProgressPreference = 'SilentlyContinue'`n" + $LaneAction.ToString())
+    [void]$shell.AddScript("`$script:inLane = `$true; `$ErrorActionPreference = 'Stop'; `$ConfirmPreference = 'None'; `$ProgressPreference = 'SilentlyContinue'`n" + $LaneAction.ToString())
     $output = New-Object 'Management.Automation.PSDataCollection[psobject]'
     $lane = [pscustomobject]@{Name = $LaneName; Shell = $shell; Output = $output; Async = $shell.BeginInvoke((New-Object 'Management.Automation.PSDataCollection[psobject]'), $output)}
     $script:lanes += $lane
@@ -195,6 +195,9 @@ function Start-InstallLane([string]$LaneName, [hashtable]$LaneVariables, [script
 function Complete-InstallLane($Lane) {
     $failure = $null
     try { [void]$Lane.Shell.EndInvoke($Lane.Async) } catch { $failure = $_.Exception; if ($failure.InnerException) { $failure = $failure.InnerException } }
+    # Log notes (Information stream) first, then the lane's own result lines (its status), in order.
+    # Only the SUCCESS output is a result, so a function that logs can no longer pollute what it returns.
+    foreach ($note in @($Lane.Shell.Streams.Information | ForEach-Object { "$($_.MessageData)" })) { Write-InstallLog $note }
     $lines = @($Lane.Output | ForEach-Object { "$_" })
     foreach ($line in $lines) { Write-InstallLog $line }
     if ($failure) {
@@ -420,6 +423,10 @@ function Write-PeerInstructions($Device) {
     try { Set-Clipboard -Value $entry -ErrorAction Stop } catch { }
 }
 function Write-InstallLog([string]$Message) {
+    # Inside a lane, log lines go to the Information stream: a function that logs AND returns a value must not
+    # pollute its own result. (Write-Output made $bin = @('OpenSSH Server: ...', path), and Join-Path then
+    # read 'OpenSSH Server:' as a drive.) Complete-InstallLane forwards these lines to the log.
+    if ($script:inLane) { Write-Information $Message; return }
     Write-Output $Message
     if ($script:logging) { Add-Content (Join-Path $root 'install.log') "$(Get-Date -Format o) $Message" -Encoding UTF8 }
 }

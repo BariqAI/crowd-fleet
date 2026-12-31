@@ -238,6 +238,25 @@ try {
     # and the real behaviour, not just the pattern: a label ending in a colon must survive.
     $signer = 'O=Example Corp'; $label = "OpenSSH MSI signer: ${signer}"
     Assert-Check ($label -ceq 'OpenSSH MSI signer: O=Example Corp') 'a diagnostic label ending in a colon renders its variable'
+    # A function that LOGS and RETURNS a value must return only its value. In a lane, Write-InstallLog used to go
+    # to the success pipeline, so $bin became @('OpenSSH Server: ...', path) and Join-Path read 'OpenSSH Server:'
+    # as a drive. That broke the OpenSSH step on every real Windows. Regression test for the Information-stream fix.
+    $script:failedSteps = @(); $script:lanes = @(); $script:laneState = @{}; $script:logging = $false
+    function Get-PathAndLog([string]$P) { Write-InstallLog 'OpenSSH Server: using the Windows capability.'; return $P }
+    # The lane copies functions at Start-InstallLane time; swap in the capture AFTER, so only the main side records.
+    $script:mainLog = @()
+    $ogLog = ${function:Write-InstallLog}
+    ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
+    $clientDir = Join-Path $repo 'client'
+    $lane = Start-InstallLane 'OpenSSH Server' @{ clientDir = $clientDir } { $bin = Get-PathAndLog $clientDir; Join-Path $bin 'sshd.exe' }
+    [void](Complete-InstallLane $lane)
+    ${function:Write-InstallLog} = $ogLog
+    $expected = Join-Path $clientDir 'sshd.exe'
+    Assert-Check ($script:failedSteps.Count -eq 0) 'a lane whose function logs and returns a path succeeds (no drive error)'
+    Assert-Check ($script:mainLog -ccontains $expected) "the lane result is the path alone (got: $($script:mainLog -join ' | '))"
+    Assert-Check (@($script:mainLog | Where-Object { $_ -match 'drive|OpenSSH Server:.*capability' }).Count -eq 1) 'exactly one log label was forwarded, and it is not the result'
+    Assert-Check ($script:mainLog -ccontains 'OpenSSH Server: using the Windows capability.') 'the lane log note was forwarded to the log'
+    Assert-Check ($script:laneState['OpenSSH Server'] -ceq $expected) "laneState holds the lane's real result ($($script:laneState['OpenSSH Server']))"
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
