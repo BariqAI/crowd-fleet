@@ -243,19 +243,26 @@ try {
     # as a drive. That broke the OpenSSH step on every real Windows. Regression test for the Information-stream fix.
     $script:failedSteps = @(); $script:lanes = @(); $script:laneState = @{}; $script:logging = $false
     function Get-PathAndLog([string]$P) { Write-InstallLog 'OpenSSH Server: using the Windows capability.'; return $P }
-    # The lane copies functions at Start-InstallLane time; swap in the capture AFTER, so only the main side records.
-    $script:mainLog = @()
-    $ogLog = ${function:Write-InstallLog}
-    ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
     $clientDir = Join-Path $repo 'client'
     $lane = Start-InstallLane 'OpenSSH Server' @{ clientDir = $clientDir } { $bin = Get-PathAndLog $clientDir; Join-Path $bin 'sshd.exe' }
-    [void](Complete-InstallLane $lane)
-    ${function:Write-InstallLog} = $ogLog
+    $laneFailed = $false
+    try { [void]$lane.Shell.EndInvoke($lane.Async) } catch { $laneFailed = $true }
+    $info = @($lane.Shell.Streams.Information | ForEach-Object { "$($_.MessageData)" })
+    $result = @($lane.Output | ForEach-Object { "$_" })
     $expected = Join-Path $clientDir 'sshd.exe'
-    Assert-Check ($script:failedSteps.Count -eq 0) 'a lane whose function logs and returns a path succeeds (no drive error)'
-    Assert-Check ($script:mainLog -ccontains $expected) "the lane result is the path alone (got: $($script:mainLog -join ' | '))"
-    Assert-Check (@($script:mainLog | Where-Object { $_ -match 'drive|OpenSSH Server:.*capability' }).Count -eq 1) 'exactly one log label was forwarded, and it is not the result'
-    Assert-Check ($script:mainLog -ccontains 'OpenSSH Server: using the Windows capability.') 'the lane log note was forwarded to the log'
+    Assert-Check (-not $laneFailed) 'a lane whose function logs and returns a path succeeds (no drive error)'
+    Assert-Check ($result.Count -eq 1 -and $result[0] -ceq $expected) "the lane result is the path alone (got: $($result -join ' | '))"
+    Assert-Check ($info.Count -eq 1 -and $info[0] -ceq 'OpenSSH Server: using the Windows capability.') "the log note went to the Information stream, not the result (got: $($info -join ' | '))"
+    $lane.Shell.Dispose()
+    # and the completer forwards both to the log and takes laneState from the result only. The lane must copy the
+    # REAL functions, so start it first and only then swap in a capturing Write-InstallLog for the main session.
+    $script:mainLog = @()
+    $lane2 = Start-InstallLane 'OpenSSH Server' @{ clientDir = $clientDir } { $bin = Get-PathAndLog $clientDir; Join-Path $bin 'sshd.exe' }
+    $ogLog = ${function:Write-InstallLog}
+    ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
+    [void](Complete-InstallLane $lane2)
+    ${function:Write-InstallLog} = $ogLog
+    Assert-Check ($script:failedSteps.Count -eq 0 -and $script:mainLog.Count -eq 2 -and $script:mainLog[0] -ceq 'OpenSSH Server: using the Windows capability.' -and $script:mainLog[1] -ceq $expected) "the completer logged the note then the result ($($script:mainLog.Count): $($script:mainLog -join ' | '))"
     Assert-Check ($script:laneState['OpenSSH Server'] -ceq $expected) "laneState holds the lane's real result ($($script:laneState['OpenSSH Server']))"
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
