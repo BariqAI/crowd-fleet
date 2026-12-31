@@ -123,16 +123,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2019, scenario: broken-acl }
+          - { os: windows-11-arm, scenario: broken-acl }
           - { os: windows-2022, scenario: broken-acl }
           - { os: windows-2025, scenario: broken-acl }
-          - { os: windows-2019, scenario: openssh-msi }
+          - { os: windows-11-arm, scenario: openssh-msi }
           - { os: windows-2022, scenario: openssh-msi }
           - { os: windows-2025, scenario: openssh-msi }
           - { os: windows-2022, scenario: half-install, preinstall: true }
           - { os: windows-2025, scenario: half-install, preinstall: true }
           - { os: windows-2022, scenario: offline-anydesk, expectFail: AnyDesk, recover: true }
-          - { os: windows-11-arm, scenario: broken-acl, experimental: true }
+          - { os: windows-11-arm, scenario: half-install, preinstall: true }
+          - { os: windows-2022, scenario: localized-admin }
+          - { os: windows-2025, scenario: localized-admin }
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
     steps:

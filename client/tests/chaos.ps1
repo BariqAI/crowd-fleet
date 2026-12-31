@@ -3,7 +3,7 @@ Chaos harness for the Windows installer (CI only). Two phases:
   -Phase break   : put the machine into a broken/worst-case state before the install runs.
   -Phase verify  : assert the installed machine is fully controllable (or, with -ExpectFailLane,
                    that exactly that lane failed while everything else came up).
-Scenarios: broken-acl, openssh-msi, half-install, offline-anydesk, clean.
+Scenarios: broken-acl, openssh-msi, half-install, offline-anydesk, localized-admin, clean.
 Exits non-zero on any failed assertion.
 #>
 param(
@@ -68,6 +68,17 @@ if ($Phase -eq 'break') {
             (Get-Content -LiteralPath $hosts) | Where-Object { $_ -notmatch 'download\.anydesk\.com' } | Set-Content -LiteralPath $hosts
             'AnyDesk host restored'
         }
+        'localized-admin' {
+            # Non-English Windows names the admin group "Administratoren", "Administradores", ... The built-in
+            # group cannot be renamed safely, so prove the MECHANISM with a group that carries such a name.
+            if (-not (Get-LocalGroup -Name 'Administratoren' -ErrorAction SilentlyContinue)) { New-LocalGroup -Name 'Administratoren' -Description 'chaos: localized admin group name' | Out-Null }
+            if (-not (Get-LocalUser -Name 'chaosadmin' -ErrorAction SilentlyContinue)) {
+                $p = ConvertTo-SecureString ('Cp!' + [guid]::NewGuid().ToString('N') + 'a9') -AsPlainText -Force
+                New-LocalUser -Name 'chaosadmin' -Password $p -PasswordNeverExpires | Out-Null
+            }
+            Add-LocalGroupMember -Group 'Administratoren' -Member 'chaosadmin' -ErrorAction SilentlyContinue
+            'created group Administratoren with member chaosadmin'
+        }
         'clean' { 'no break' }
         default { throw "unknown scenario $Scenario" }
     }
@@ -103,6 +114,27 @@ if ($ExpectFailLane) {
     $errs = @($lastRun -split "`n" | Select-String 'ERROR')
     Check ($errs.Count -eq 0) "last run has no ERROR ($($errs.Count) found)"
     Check ($lastRun -notmatch 'NOT FINISHED') 'last run did not report NOT FINISHED'
+}
+
+if ($Scenario -eq 'localized-admin') {
+    # (a) sshd_config must name the admin group THIS Windows uses, resolved from its SID, not a hardcoded English name.
+    $bySid = ([Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
+    $cfg = Get-Content (Join-Path $sshDir 'sshd_config') -Raw
+    Check ($cfg -match ('(?im)^Match Group ' + [regex]::Escape($bySid) + '\s*$')) "sshd_config matches this machine's real admin group name '$bySid'"
+    # (b) the mechanism with a localized NAME: a member of 'Administratoren' must get that block's settings.
+    $keyDir = Join-Path $env:TEMP 'chaos-sshd-keys'; New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+    Get-ChildItem $sshDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Copy-Item -Destination $keyDir -Force
+    $sshdDir = Split-Path -Parent $runningSshd
+    if (-not (Test-Path (Join-Path $keyDir 'ssh_host_ed25519_key'))) { & (Join-Path $sshdDir 'ssh-keygen.exe') -A -f $keyDir 2>&1 | Out-Null }
+    $test = Join-Path $env:TEMP 'chaos-sshd-test.conf'
+    $hostKey = (Join-Path $keyDir 'ssh_host_ed25519_key').Replace('\', '/')
+    $conf = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/chaos_authorized_keys', 'Match Group Administratoren', '    PasswordAuthentication yes')
+    [IO.File]::WriteAllLines($test, [string[]]$conf, (New-Object Text.UTF8Encoding $false))
+    $eff = (& $runningSshd -T -f $test -C 'user=chaosadmin,host=x,addr=127.0.0.1' 2>&1 | Out-String)
+    Check ($eff -match '(?im)^passwordauthentication yes') "sshd applies a 'Match Group Administratoren' block to a member (localized group names work)"
+    $effOther = (& $runningSshd -T -f $test -C "user=$env:USERNAME,host=x,addr=127.0.0.1" 2>&1 | Out-String)
+    Check ($effOther -match '(?im)^passwordauthentication no') 'the same block does NOT apply to a non-member'
+    Remove-Item $test -Force -ErrorAction SilentlyContinue; Remove-Item $keyDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 switch ($Scenario) {
