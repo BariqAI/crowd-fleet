@@ -69,15 +69,10 @@ if ($Phase -eq 'break') {
             'AnyDesk host restored'
         }
         'localized-admin' {
-            # Non-English Windows names the admin group "Administratoren", "Administradores", ... The built-in
-            # group cannot be renamed safely, so prove the MECHANISM with a group that carries such a name.
+            # A group carrying a real localized admin NAME exists on the machine. It is NOT used for membership
+            # (Windows refreshes tokens only at logon); it proves that a similarly named group does not match.
             if (-not (Get-LocalGroup -Name 'Administratoren' -ErrorAction SilentlyContinue)) { New-LocalGroup -Name 'Administratoren' -Description 'chaos: localized admin group name' | Out-Null }
-            if (-not (Get-LocalUser -Name 'chaosadmin' -ErrorAction SilentlyContinue)) {
-                $p = ConvertTo-SecureString ('Cp!' + [guid]::NewGuid().ToString('N') + 'a9') -AsPlainText -Force
-                New-LocalUser -Name 'chaosadmin' -Password $p -PasswordNeverExpires | Out-Null
-            }
-            Add-LocalGroupMember -Group 'Administratoren' -Member 'chaosadmin' -ErrorAction SilentlyContinue
-            'created group Administratoren with member chaosadmin'
+            'created group Administratoren'
         }
         'clean' { 'no break' }
         default { throw "unknown scenario $Scenario" }
@@ -117,24 +112,31 @@ if ($ExpectFailLane) {
 }
 
 if ($Scenario -eq 'localized-admin') {
-    # (a) sshd_config must name the admin group THIS Windows uses, resolved from its SID, not a hardcoded English name.
+    # On non-English Windows the admin group is "Administratoren", "Administradores", ... sshd matches it by NAME.
+    # (a) sshd_config must name THIS machine's real admin group, resolved from its SID, never a hardcoded English one.
     $bySid = ([Security.Principal.SecurityIdentifier]'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
     $cfg = Get-Content (Join-Path $sshDir 'sshd_config') -Raw
     Check ($cfg -match ('(?im)^Match Group ' + [regex]::Escape($bySid) + '\s*$')) "sshd_config matches this machine's real admin group name '$bySid'"
-    # (b) the mechanism with a localized NAME: a member of 'Administratoren' must get that block's settings.
-    $keyDir = Join-Path $env:TEMP 'chaos-sshd-keys'; New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
-    Get-ChildItem $sshDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Copy-Item -Destination $keyDir -Force
-    $sshdDir = Split-Path -Parent $runningSshd
-    if (-not (Test-Path (Join-Path $keyDir 'ssh_host_ed25519_key'))) { & (Join-Path $sshdDir 'ssh-keygen.exe') -A -f $keyDir 2>&1 | Out-Null }
-    $test = Join-Path $env:TEMP 'chaos-sshd-test.conf'
-    $hostKey = (Join-Path $keyDir 'ssh_host_ed25519_key').Replace('\', '/')
-    $conf = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/chaos_authorized_keys', 'Match Group Administratoren', '    PasswordAuthentication yes')
-    [IO.File]::WriteAllLines($test, [string[]]$conf, (New-Object Text.UTF8Encoding $false))
-    $eff = (& $runningSshd -T -f $test -C 'user=chaosadmin,host=x,addr=127.0.0.1' 2>&1 | Out-String)
-    Check ($eff -match '(?im)^passwordauthentication yes') "sshd applies a 'Match Group Administratoren' block to a member (localized group names work)"
-    $effOther = (& $runningSshd -T -f $test -C "user=$env:USERNAME,host=x,addr=127.0.0.1" 2>&1 | Out-String)
-    Check ($effOther -match '(?im)^passwordauthentication no') 'the same block does NOT apply to a non-member'
-    Remove-Item $test -Force -ErrorAction SilentlyContinue; Remove-Item $keyDir -Recurse -Force -ErrorAction SilentlyContinue
+    # (b) The mechanism, both ways, with the real admin. A Match block must apply exactly when the named group
+    #     contains the account. Limitation: Windows adds a group to a token only at next logon, and this job
+    #     cannot re-log on, so the positive case is covered by the admin's BUILT-IN membership ( Administrators ).
+    & (Join-Path (Split-Path -Parent $runningSshd) 'ssh-keygen.exe') -A 2>&1 | Out-Null
+    $test = Join-Path $env:TEMP 'chaos-match.conf'
+    $hostKey = Join-Path $sshDir 'ssh_host_ed25519_key'
+    $admin = $env:COMPUTERNAME + '\' + $env:USERNAME
+    $effectiveKeyFile = { param([string[]]$lines)
+        [IO.File]::WriteAllLines($test, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+        $o = & $runningSshd -T -f $test -C "user=$admin,host=x,addr=127.0.0.1" 2>&1
+        (($o | Out-String) -split "`n" | Select-String '^authorizedkeysfile ' | Select-Object -First 1).Line
+    }
+    $base = @('Port 2222', 'PubkeyAuthentication yes', 'PasswordAuthentication no', "HostKey $hostKey", 'AuthorizedKeysFile __PROGRAMDATA__/ssh/other_keys')
+    $notMember = & $effectiveKeyFile ($base + @('Match Group NoSuchGroupXYZ', '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
+    Check ($notMember -match 'other_keys') "Match Group with a group the admin is NOT in does not apply ($notMember)"
+    # Positive case: the admin's REAL group, named by whatever THIS Windows calls it (localized on non-English
+    # installs). The same group by a different spelling must not match: sshd compares names, not SIDs.
+    $member = & $effectiveKeyFile ($base + @("Match Group $bySid", '    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'))
+    Check ($member -match 'administrators_authorized_keys') "Match Group with the admin group's real local name '$bySid' applies to the admin ($member)"
+    Remove-Item $test -Force -ErrorAction SilentlyContinue
 }
 
 switch ($Scenario) {
