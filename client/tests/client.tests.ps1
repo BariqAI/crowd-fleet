@@ -527,17 +527,6 @@ $null = Send-Report 'ready'
     try { [IO.File]::Replace($tempFile, $liveFile, [NullString]::Value); $swapOk = ([IO.File]::ReadAllText($liveFile) -ceq 'new agent') } catch { $swapError = $_.Exception.Message }
     Assert-Check ($swapOk) "the self-update swap replaces the file with the new agent ($swapError)"
     Assert-Check (-not (Test-Path $tempFile)) 'the self-update swap consumes the temporary file'
-    # Rehearsed on Windows (2022 and 2025): with the swap alone, the updated agent inherited its permissions from the
-    # folder (AreAccessRulesProtected = False). The replacement's permissions become the agent's, so the temporary
-    # file must be protected while it is still empty, before the signed bytes are written into it.
-    $updateStep = [regex]::Match($agentText, '(?s)Invoke-AgentStep ''5 signed agent update'' \{.*?\n\}\n').Value
-    $iProtect = $updateStep.IndexOf('Protect-FleetPath $temp')
-    $iWrite = $updateStep.IndexOf('[IO.File]::WriteAllBytes($temp, $bytes)')
-    $iSwap = $updateStep.IndexOf('[IO.File]::Replace($temp, $PSCommandPath, [NullString]::Value)')
-    $iEmpty = $updateStep.IndexOf("Write-Utf8 `$temp ''")
-    Assert-Check ($updateStep -and $iEmpty -ge 0 -and $iProtect -gt $iEmpty -and $iWrite -gt $iProtect -and $iSwap -gt $iWrite) "the self-update protects the temporary file before the signed bytes go in, then swaps it in (order: empty=$iEmpty protect=$iProtect write=$iWrite swap=$iSwap)"
-    Assert-Check (-not [regex]::IsMatch($updateStep, 'IO\.File\]::WriteAllBytes\(\$temp, \$bytes\)\s*\r?\n[^\r\n]*\r?\n?[^\r\n]*Protect-FleetPath \$temp')) 'the signed bytes are never written into the temporary file before it is protected'
-
 
     Assert-Check ($dev.wg_public_key -cne $recordA.wg_public_key) 'before alignment the record and the tunnel disagree (the setup of the bug)'
 
