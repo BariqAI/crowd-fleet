@@ -293,6 +293,46 @@ try {
         Assert-Check (-not [regex]::IsMatch($body, '(?m)^\s*return .*\$(note|lastFailure|script:\w*Note)')) "$tool never returns a success line carrying an unreported password failure"
         Assert-Check (-not [regex]::IsMatch($body, "WARNING password not set")) "$tool no longer reports an unset password as a warning inside a success line"
     }
+    # AnyDesk's password, simulated with the behaviour measured on Windows (run 53068761794): the value already
+    # current -> exit 9011 and nothing changes; a different value -> exit 0 and the stored hash changes; a service
+    # that is still starting -> 9011 while no password is stored yet. The installer's own block is run against it.
+    $anyBody = [regex]::Match($installerText, '(?s)function Install-AnyDesk\(.*?\n\}').Value
+    $pwBlock = $anyBody.Substring($anyBody.IndexOf('$conf = Join-Path $env:ProgramData'))
+    $pwBlock = $pwBlock.Substring(0, $pwBlock.IndexOf("    `$script:anydeskId = ''"))
+    foreach ($case in @(
+        @{Name = 'fresh install, service slow to answer'; Current = $null; SlowCalls = 3; WantPassword = $true; WantOk = $true },
+        @{Name = 'rerun, our password already current'; Current = 'wanted'; SlowCalls = 0; WantPassword = $true; WantOk = $true },
+        @{Name = 'a foreign password is left behind'; Current = 'foreign'; SlowCalls = 0; WantPassword = $true; WantOk = $true },
+        @{Name = 'the service never stores anything'; Current = $null; SlowCalls = 999; WantPassword = $false; WantOk = $false }
+    )) {
+        $script:adCurrent = $case.Current; $script:adCalls = 0; $script:adHashSeq = 0
+        $script:adDir = Join-Path $temp ('ad-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $script:adDir | Out-Null
+        $env:ProgramData = $script:adDir
+        $confPath = Join-Path $script:adDir 'AnyDesk\system.conf'
+        if ($null -ne $case.Current) { New-Item -ItemType Directory -Path (Split-Path $confPath) | Out-Null; [IO.File]::WriteAllText($confPath, "ad.security.permission_profiles._unattended_access.pwd = hash-of-$($case.Current)`n") }
+        # The fake: behaves like the real exe for the three measured facts.
+        function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
+            if ("$Arguments" -ne '--set-password') { throw "unexpected call $Arguments" }
+            $script:adCalls++
+            if ($script:adCalls -le $case.SlowCalls) { throw 'External command AnyDesk.exe failed (exit 9011).' }
+            if ($null -ne $script:adCurrent -and $script:adCurrent -ceq $Text) { throw 'External command AnyDesk.exe failed (exit 9011).' }
+            New-Item -ItemType Directory -Path (Split-Path $confPath) -Force | Out-Null
+            $script:adHashSeq++; $script:adCurrent = $Text
+            [IO.File]::WriteAllText($confPath, "ad.security.permission_profiles._unattended_access.pwd = hash-$($script:adHashSeq)`n")
+            return ''
+        }
+        $exe = 'AnyDesk.exe'; $Password = 'wanted'; $script:anydeskSet = $false; $script:anydeskWhy = ''
+        $outcome = 'ok'
+        try { Invoke-Expression $pwBlock.Replace('} 120)', '} 12)') } catch { $outcome = "threw: $($_.Exception.Message)" }
+        if ($case.WantOk) {
+            Assert-Check ($outcome -ceq 'ok' -and $script:adCurrent -ceq 'wanted') "AnyDesk password, $($case.Name): accepted and our password is stored ($outcome)"
+        } else {
+            Assert-Check ($outcome -like 'threw:*did not store the password*') "AnyDesk password, $($case.Name): reported as a failure ($outcome)"
+        }
+        Remove-Item function:Invoke-Program -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:adDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $env:ProgramData = [Environment]::GetFolderPath('CommonApplicationData')
     # The idiom itself: Wait-Until returns $false at its deadline, and a caller must be able to see that.
     $script:idProbe = ''
     $found = Wait-Until { $script:idProbe = ''; $script:idProbe -match '\A[0-9]{6,}\z' } 1

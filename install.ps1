@@ -566,20 +566,43 @@ function Install-AnyDesk([string]$Password) {
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
-    # AnyDesk returns 9011 when --set-password runs before its service is up, so wait for it first.
+    # The service writes the unattended password into system.conf. Start it and give it a moment before the first call.
     if (Get-Service AnyDesk -ErrorAction SilentlyContinue) {
         Set-Service AnyDesk -StartupType Automatic
         if ((Get-Service AnyDesk).Status -ne 'Running') { Start-Service AnyDesk -ErrorAction SilentlyContinue }
     }
     $serviceUp = Wait-Until { (Get-Service AnyDesk -ErrorAction SilentlyContinue).Status -eq 'Running' } 45
     if (-not $serviceUp) { throw 'The AnyDesk service did not start; AnyDesk would be unreachable.' }
-    $script:anydeskSet = $false; $script:anydeskWhy = ''
+    # Proven on Windows (rerun, service Running): --set-password exits 9011 when the value asked for is ALREADY the
+    # current one; the same value keeps failing for 90 s, a different value succeeds a second later and changes the
+    # hash the service stores in system.conf. So the exit code alone proves nothing. The stored hash does:
+    #  1. ask for our password. Accepted (exit 0) and a password is stored -> done;
+    #  2. refused with 9011 (already this value): set a throwaway value, then ours again; both must be accepted.
+    # A fresh install races the service for its first seconds, so every step retries until its deadline. A password
+    # left behind by an earlier install or another tool is always replaced.
+    $conf = Join-Path $env:ProgramData 'AnyDesk\system.conf'
+    $storedHash = { try { [string](Select-String -Path $conf -Pattern 'unattended_access\.pwd\s*=' -ErrorAction Stop | Select-Object -First 1).Line } catch { '' } }
+    $script:anydeskWhy = ''
+    $ask = {
+        param([string]$Value, [string]$Before)
+        try { Invoke-Program $exe @('--set-password') $Value | Out-Null }
+        catch { $script:anydeskWhy = $_.Exception.Message; return $false }
+        Start-Sleep -Seconds 2
+        $now = & $storedHash
+        if (-not $now) { $script:anydeskWhy = 'AnyDesk stored no password'; return $false }
+        return $true   # accepted, and a password is stored
+    }
+    $script:anydeskSet = $false
     [void](Wait-Until {
-        try { Invoke-Program $exe @('--set-password') $Password | Out-Null; $script:anydeskSet = $true }
-        catch { $script:anydeskWhy = $_.Exception.Message }
+        $script:anydeskSet = & $ask $Password (& $storedHash)
+        if (-not $script:anydeskSet -and $script:anydeskWhy -match 'exit 9011') {
+            $bytes = New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+            $throwaway = -join ($bytes | ForEach-Object { 'abcdefghijklmnopqrstuvwxyz0123456789'[$_ % 36] })
+            if (& $ask $throwaway (& $storedHash)) { $script:anydeskSet = & $ask $Password (& $storedHash) }
+        }
         $script:anydeskSet
-    } 60)
-    if (-not $script:anydeskSet) { throw "AnyDesk did not accept the password ($script:anydeskWhy); it would be unreachable with the one shown." }
+    } 120)
+    if (-not $script:anydeskSet) { throw "AnyDesk did not store the password ($script:anydeskWhy); it would be unreachable with the one shown." }
     $script:anydeskId = ''
     $idFound = Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60
     if (-not $idFound) { throw 'AnyDesk printed no ID; the operator could not connect.' }
