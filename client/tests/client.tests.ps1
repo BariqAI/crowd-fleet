@@ -418,8 +418,8 @@ try {
     $installerText = Get-Content $installer -Raw
     $mainBody = $installerText.Substring($installerText.IndexOf('$resolved = Resolve-Device'))
     $mainBody = $mainBody.Substring(0, $mainBody.IndexOf('$sshLane = Start-InstallLane'))
-    Assert-Check ($mainBody -match "Invoke-Program \(Get-WireGuardTool\) @\('pubkey'\)" -and $mainBody -match 'wg_public_key = \$liveKey') 'the reported public key is derived from the tunnel''s private key'
-    $iLive = $mainBody.IndexOf('wg_public_key = $liveKey'); $iSave = $mainBody.IndexOf('Save-Device $saved $resolved.Bytes'); $iBytes = $mainBody.IndexOf('$resolved.Bytes = [Text.Encoding]::UTF8.GetBytes')
+    Assert-Check ($mainBody.Contains("Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey") -and $mainBody.Contains('Align-DeviceWithTunnel $resolved.Bytes $livePrivateKey $liveKey')) 'the reported public key is derived from the tunnel''s private key and written into the record'
+    $iLive = $mainBody.IndexOf('Align-DeviceWithTunnel $resolved.Bytes $livePrivateKey $liveKey'); $iSave = $mainBody.IndexOf('Save-Device $saved $resolved.Bytes'); $iBytes = $mainBody.LastIndexOf('$resolved.Bytes = [Text.Encoding]::UTF8.GetBytes', $iSave)
     Assert-Check ($iLive -ge 0 -and $iBytes -gt $iLive -and $iSave -gt $iBytes) "the record is re-serialised from the aligned device and saved after (order: $iLive < $iBytes < $iSave)"
     Assert-Check ($mainBody.Contains('Write-InstallLog $script:identityNote') -and $mainBody.IndexOf('Write-InstallLog $script:identityNote') -gt $mainBody.IndexOf('$script:logging = $true')) 'the kept-key note is logged where it reaches install.log and the report'
     $confText = "[Interface]`r`nPrivateKey = $('A' * 43)=`r`nAddress = 10.222.0.121/32`r`n`r`n[Peer]`r`nPublicKey = $('B' * 43)=`r`nEndpoint = hub.example.com:51820`r`nAllowedIPs = 10.222.0.1/32`r`nPersistentKeepalive = 25`r`n"
@@ -431,6 +431,39 @@ try {
     $keyA = ('A' * 43) + '='
     Assert-Check ($tunnelText.Contains("PrivateKey = $keyA") -and $tunnelText.Contains('Address = 10.222.0.121/32') -and -not $tunnelText.Contains($recordB.wg_private_key)) 'Get-CrowdConf keeps the tunnel''s own key and address (existing behaviour, the reason the record must follow)'
     Assert-Check ($dev.wg_public_key -cne $recordA.wg_public_key) 'before alignment the record and the tunnel disagree (the setup of the bug)'
+
+    # A device record the hub issued can carry rustdesk_password (cf-device new --rustdesk-password). Aligning the record
+    # with the tunnel must change only the key fields and keep every other field, or the PC silently switches to a random
+    # remote password on its first rerun. The installer's own alignment code is run here against such a record.
+    $issued = [ordered]@{v = 1; id = 'issued-1'; name = 'pc-issued'; tunnel_ip = '10.222.0.118'; wg_private_key = ('C' * 43) + '='; wg_public_key = ('D' * 43) + '='; created = '2026-12-01T00:00:00.0000000+00:00'; rustdesk_password = 'HubChosen-Pass-1'}
+    $issuedPath = Join-Path $deviceDir 'issued.json'
+    # Save-Device protects the file with Windows ACLs; on Linux there is no Get-Acl, so stand in a no-op protector for
+    # this one call (the real one runs in every Windows job).
+    $realProtect2 = ${function:Protect-FleetPath}
+    if (-not $IsWindows) { ${function:Protect-FleetPath} = { param([string]$Path, [switch]$UsersRead) } }
+    try { Save-Device $issuedPath ([Text.Encoding]::UTF8.GetBytes(($issued | ConvertTo-Json -Compress))) }
+    finally { ${function:Protect-FleetPath} = $realProtect2 }
+    $align = [regex]::Match($installerText, '(?s)(?m)^    \$livePrivateKey = \[regex\]::Match.*?(?=^    New-Item -ItemType Directory -Path \$root -Force)').Value
+    Assert-Check ([bool]$align) 'the identity alignment block was found in the installer'
+    $livePub = ('L' * 43) + '='   # a well-formed key: 43 base64 characters and '=' (the record validator checks the shape)
+    foreach ($confKey in (('A' * 43) + '='), $issued.wg_private_key) {
+        $conf = "[Interface]`r`nPrivateKey = $confKey`r`nAddress = 10.222.0.118/32`r`n`r`n[Peer]`r`nPublicKey = $('B' * 43)=`r`nEndpoint = hub.example.com:51820`r`nAllowedIPs = 10.222.0.1/32`r`nPersistentKeepalive = 25`r`n"
+        $resolved = Resolve-Device '' '' 'https://example.invalid' $issuedPath '' 0
+        $device = $resolved.Device; $existing = $conf; $config = $cfg; $script:identityNote = ''; $script:alignError = ''
+        $script:pubAnswer = if ($confKey -ceq $issued.wg_private_key) { $issued.wg_public_key } else { $livePub }
+        $script:pubSeen = ''
+        $ogPub = ${function:Invoke-Program}; ${function:Invoke-Program} = { param([string]$Exe, [string[]]$Arguments, [string]$Text) $script:pubSeen = "$Arguments|$Text"; $script:pubAnswer }
+        $ogTool = ${function:Get-WireGuardTool}; ${function:Get-WireGuardTool} = { 'wg-stub' }
+        $aligned = $null
+        try { Invoke-Expression $align; $aligned = ConvertFrom-DeviceBytes $resolved.Bytes }
+        catch { $script:alignError = $_.Exception.Message }
+        finally { ${function:Invoke-Program} = $ogPub; ${function:Get-WireGuardTool} = $ogTool }
+        $caseName = if ($confKey -ceq $issued.wg_private_key) { 'record matches the tunnel' } else { 'record differs from the tunnel' }
+        Assert-Check ($aligned -and $script:pubSeen -ceq "pubkey|$confKey" -and $aligned.wg_private_key -ceq $confKey -and $aligned.wg_public_key -ceq $script:pubAnswer) "alignment, ${caseName}: the saved record carries the tunnel's key ($($script:alignError))"
+        Assert-Check ($aligned -and $aligned.rustdesk_password -ceq 'HubChosen-Pass-1') "alignment, ${caseName}: the hub-issued rustdesk_password survives (got: $($aligned.rustdesk_password))"
+        Assert-Check ($aligned -and $aligned.id -ceq 'issued-1' -and $aligned.name -ceq 'pc-issued' -and $aligned.tunnel_ip -ceq '10.222.0.118' -and $aligned.created -ceq $issued.created) "alignment, ${caseName}: id, name, address and creation time are unchanged ($($aligned.id) $($aligned.name) $($aligned.tunnel_ip))"
+    }
+
     # A slow or hung RustDesk/AnyDesk used to hold back the self-repair agent and every report. The agent and the first
     # report must not depend on them.
     $installerText = Get-Content $installer -Raw

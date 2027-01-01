@@ -545,6 +545,15 @@ function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     ConvertFrom-DeviceBytes $bytes | Out-Null
     return ,$bytes
 }
+function Align-DeviceWithTunnel([byte[]]$Bytes, [string]$PrivateKey, [string]$PublicKey, [string]$TunnelIp) {
+    # The saved record with three fields replaced and every other field kept, then validated like a fresh record.
+    $record = ConvertFrom-DeviceBytes $Bytes
+    $copy = [ordered]@{}
+    foreach ($property in $record.PSObject.Properties) { $copy[$property.Name] = $property.Value }
+    $copy['wg_private_key'] = "$PrivateKey"; $copy['wg_public_key'] = "$PublicKey"; $copy['tunnel_ip'] = "$TunnelIp"
+    return ConvertFrom-DeviceBytes ([Text.Encoding]::UTF8.GetBytes(($copy | ConvertTo-Json -Compress)))
+}
+
 function Save-Device([string]$Path, [byte[]]$Bytes) {
     if (-not (Test-Path $Path)) { Write-Utf8 $Path '' }
     Protect-FleetPath $Path
@@ -768,19 +777,25 @@ try {
     $livePrivateKey = [regex]::Match($existing, '(?m)^\s*PrivateKey\s*=\s*(\S+)\s*$').Groups[1].Value
     if ($livePrivateKey) {
         # This PC already has a tunnel identity: adopt, report and save THAT, never the one from a new or re-issued record.
-        $liveKey = Invoke-ProgramOnceMore { Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey }
+        # Only the key fields change; every other field of the record stays as it was (a record issued by the hub can
+        # carry rustdesk_password, and dropping it would silently switch the PC to a random remote password).
+        $liveKey = [string](Invoke-ProgramOnceMore { Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey })
+        $liveKey = "$liveKey".Trim()
         if ($device.wg_private_key -cne $livePrivateKey) {
             $script:identityNote = 'This PC already had a tunnel key, so it kept that key (the device record differed); adopt the key printed below.'
-            $device = ConvertFrom-DeviceBytes ([Text.Encoding]::UTF8.GetBytes(([ordered]@{v = 1; id = $device.id; name = $device.name; tunnel_ip = $device.tunnel_ip; wg_private_key = $livePrivateKey; wg_public_key = $liveKey; created = $device.created} | ConvertTo-Json -Compress)))
+            $device = Align-DeviceWithTunnel $resolved.Bytes $livePrivateKey $liveKey $device.tunnel_ip
+            $resolved.Bytes = [Text.Encoding]::UTF8.GetBytes(($device | ConvertTo-Json -Compress))
         }
     }
     $tunnel = Get-CrowdConf $config $device $existing
     if ($existing) {
         # Get-CrowdConf keeps the address in crowd.conf as well; the record must say the same.
         $liveAddress = [regex]::Match($existing, '(?m)^\s*Address\s*=\s*(\S+?)/32\s*$').Groups[1].Value
-        if ($liveAddress -and $device.tunnel_ip -cne $liveAddress) { $device.tunnel_ip = $liveAddress }
+        if ($liveAddress -and $device.tunnel_ip -cne $liveAddress) {
+            $device = Align-DeviceWithTunnel $resolved.Bytes $device.wg_private_key $device.wg_public_key $liveAddress
+            $resolved.Bytes = [Text.Encoding]::UTF8.GetBytes(($device | ConvertTo-Json -Compress))
+        }
     }
-    $resolved.Bytes = [Text.Encoding]::UTF8.GetBytes((($device | Select-Object v, id, name, tunnel_ip, wg_private_key, wg_public_key, created) | ConvertTo-Json -Compress))
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     Protect-FleetPath $root
     Save-Device $saved $resolved.Bytes
