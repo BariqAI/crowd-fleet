@@ -99,6 +99,14 @@ function Get-CrowdConf($Config, $Device, [string]$Existing) {
 }
 function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
     Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    # The MSI build adds its own inbound rule for sshd.exe (a GUID name, Private profile, any source), which left
+    # port 22 open to the LAN. Close every rule that admits traffic to an OpenSSH sshd program, whatever it is called;
+    # a site's own rules for other programs are not ours to touch.
+    Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object {
+        if ($_.Name -like 'CrowdFleet-*') { return $false }
+        $program = "$($_ | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)"
+        return $program -match '(?i)\\OpenSSH\\sshd\.exe$'
+    } | Disable-NetFirewallRule | Out-Null
     Get-NetFirewallRule -Name 'RemoteDesktop-*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
     foreach ($entry in @(@('SSH', 22), @('RDP', 3389))) {
         $name = "CrowdFleet-$($entry[0])-HubOnly"; $port = $entry[1]
@@ -203,7 +211,10 @@ Invoke-AgentStep '5 signed agent update' {
         $errors = $null; $tokens = $null
         [void][Management.Automation.Language.Parser]::ParseFile($temp, [ref]$tokens, [ref]$errors)
         if ($errors.Count) { throw 'Signed agent has invalid PowerShell syntax; current agent retained.' }
-        [IO.File]::Replace($temp, $PSCommandPath, $null)
+        # Windows PowerShell 5.1 turns $null into an empty path here and the call throws ("The path is not of a legal form"),
+        # so no agent update could ever be applied. [NullString]::Value is a real null. The replaced file keeps its own
+        # permissions: only SYSTEM and Administrators can write it (inherited from the protected CrowdFleet folder).
+        [IO.File]::Replace($temp, $PSCommandPath, [NullString]::Value)
     } finally { if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
 Invoke-AgentStep '6 remote desktop services' {
@@ -226,4 +237,31 @@ Invoke-AgentStep '7 status' {
     } else { $handshakeAge = $null; $endpoint = $null }
     $status = [ordered]@{timestamp = [DateTimeOffset]::UtcNow.ToString('o'); service_state = $(if ($state) { "$($state.Status)" } else { 'Missing' }); handshake_age = $handshakeAge; endpoint = $endpoint; config_version = $configVersion}
     Write-Utf8 (Join-Path $root 'status.json') ($status | ConvertTo-Json -Compress)
+}
+
+function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
+    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    # The MSI build adds its own inbound rule for sshd.exe (a GUID name, Private profile, any source), which left
+    # port 22 open to the LAN. Close every rule that admits traffic to an OpenSSH sshd program, whatever it is called;
+    # a site's own rules for other programs are not ours to touch.
+    Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object {
+        if ($_.Name -like 'CrowdFleet-*') { return $false }
+        $program = "$($_ | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)"
+        return $program -match '(?i)\\OpenSSH\\sshd\.exe$'
+    } | Disable-NetFirewallRule | Out-Null
+    Get-NetFirewallRule -Name 'RemoteDesktop-*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    foreach ($entry in @(@('SSH', 22), @('RDP', 3389))) {
+        $name = "CrowdFleet-$($entry[0])-HubOnly"; $port = $entry[1]
+        $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+        $valid = $false
+        if ($rule) {
+            $addresses = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
+            $filter = $rule | Get-NetFirewallPortFilter
+            $valid = $addresses.Count -eq 1 -and $addresses[0] -eq $HubIP -and $filter.LocalPort -eq "$port" -and $filter.Protocol -eq 'TCP' -and $filter.RemotePort -eq 'Any' -and $rule.Enabled -eq 'True' -and $rule.Direction -eq 'Inbound' -and $rule.Action -eq 'Allow' -and $rule.Profile -eq 'Any'
+        }
+        if ($Force -or -not $valid) {
+            if ($rule) { $rule | Remove-NetFirewallRule }
+            New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -LocalPort $port -RemoteAddress $HubIP -Profile Any | Out-Null
+        }
+    }
 }
