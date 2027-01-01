@@ -49,7 +49,11 @@ try {
     Check (-not ($body -match 'report-check-password|report-pc|123456789|A step')) 'nothing readable leaks in the body: no password, name, ID or step'
     # --- the operator's side: the reader opens it with the matching key, and refuses it with another key.
     $env:INBOX_PEM = $keyPem
-    $openedText = $body | python3 (Join-Path $repo 'hub\cf-inbox') --decrypt-stdin 2>$null
+    # Windows runners have python but not python3 on PATH; the reader needs the cryptography module.
+    $python = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
+    $dependency = & $python -c 'import cryptography' 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "the report reader's dependency is missing on this machine ($python, cryptography): $dependency" }
+    $openedText = $body | & $python (Join-Path $repo 'hub\cf-inbox') --decrypt-stdin 2>$null
     if ($LASTEXITCODE -ne 0) { throw "the operator's reader refused a sealed report (exit $LASTEXITCODE)" }
     $opened = ([string]($openedText -join '')) | ConvertFrom-Json
     Check ($opened.name -ceq 'report-pc' -and $opened.stage -ceq 'ready' -and $opened.tunnel_ip -ceq '10.222.0.147') 'the operator''s reader opens the report: name, stage and tunnel address'
@@ -57,7 +61,7 @@ try {
     Check ($opened.rustdesk -ceq 'RustDesk: ID 123456789' -and $opened.adopt -match 'cf-device adopt report-pc') 'the operator receives the remote desktop IDs and the adopt line'
     $null = & openssl genrsa -out (Join-Path $work 'other.pem') 2048 2>$null
     $env:INBOX_PEM = Join-Path $work 'other.pem'
-    $refused = $body | python3 (Join-Path $repo 'hub\cf-inbox') --decrypt-stdin 2>$null
+    $refused = $body | & $python (Join-Path $repo 'hub\cf-inbox') --decrypt-stdin 2>$null
     Check ($LASTEXITCODE -ne 0 -and -not $refused) 'the report does not open with another key'
     # --- a refused transport is reported as not delivered: the outcome the installer acts on.
     ${function:Invoke-RestMethod} = { param([string]$Uri, [string]$Method, $Body, [string]$ContentType, [int]$TimeoutSec) throw 'The remote server returned an error: (500) Internal Server Error.' }

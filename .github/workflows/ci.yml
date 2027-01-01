@@ -117,7 +117,10 @@ jobs:
       - name: The program runner on Windows PowerShell 5.1 (exit codes, exact stdin bytes, a hung program is stopped)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/runner-51.ps1
-      - name: The encrypted report on Windows PowerShell 5.1 (built, sealed, sent to a local receiver, opened with the operator's reader)
+      - name: The report reader's dependency (the operator's cf-inbox needs Python's cryptography module)
+        shell: pwsh
+        run: python -m pip install --quiet --disable-pip-version-check cryptography
+      - name: The encrypted report on Windows PowerShell 5.1 (built, sealed and posted by the installer's own code, opened with the operator's reader)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/report-51.ps1
       - name: Rerun from a file (idempotent, exit code 0)
