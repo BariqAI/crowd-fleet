@@ -98,6 +98,8 @@ jobs:
           Check ($agentLog -match 'OK 6 remote desktop services' -and $agentLog -match 'OK 7 status') 'agent run: remote services and status steps OK'
           Check (Test-Path C:\ProgramData\CrowdFleet\status.json) 'agent wrote status.json'
           if ($failed.Count) { throw "Failed: $($failed -join ', ')" }
+      # The job downloads install.ps1 from the raw URL, so the check's own file needs a checkout.
+      - uses: actions/checkout@v4
       - name: The program runner on Windows PowerShell 5.1 (exit codes, exact stdin bytes, a hung program is stopped)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/runner-51.ps1

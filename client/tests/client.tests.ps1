@@ -574,8 +574,39 @@ try {
     Assert-Check (-not [regex]::IsMatch($ipCode, '(?m)^\s*[^#\n]*\$process = Start-Process')) 'Start-Process -Wait is not called directly in the installer''s own thread (it could never return)'
     Assert-Check ($ipCode.Contains('[void]$shell.AddScript(') -and $ipCode.Contains('$async.AsyncWaitHandle.WaitOne(120000)') -and $ipCode.Contains('if ($shell) { try { $shell.Stop() } catch { }; $shell.Dispose() }')) 'the program runs in a background runspace with a 120-second deadline, which is stopped in every case'
     Assert-Check ($ipCode.Contains('$started.ContainsKey(''Id'')') -and $ipCode.Contains('Stop-CrowdProcessTree $live') -and $ipCode.Contains('did not finish within 120 seconds and was stopped')) 'on a timeout the program that was started is stopped and the step fails'
-    Assert-Check ($ipCode.Contains('-or $null -eq $started.Code) { throw') -and $ipCode.Contains('its exit code could not be read')) 'an exit code that cannot be read is reported as such, never as a silent pass or an empty "exit )"'
+    Assert-Check ($ipCode.Contains('-or $null -eq $started.Code) {') -and $ipCode.Contains('its exit code could not be read') -and $ipCode.Contains('throw (New-Object CrowdFleetExitCodeUnreadableException')) 'an exit code that cannot be read is reported as such (its own exception type), never as a silent pass or an empty "exit )"'
     Assert-Check ($ipCode.Contains('$shell.Streams.Error') -and $ipCode.Contains('could not run:')) 'a program that cannot be started is reported with the system''s reason, not as an empty result'
+    # The behaviour of the retry helper, with real errors, under the installer's own ErrorActionPreference:
+    # it repeats a call only when the program's exit code could not be read, never for a real failure.
+    $savedPreference = $ErrorActionPreference; $ErrorActionPreference = 'Stop'
+    try {
+        $script:calls = 0
+        $once = Invoke-ProgramOnceMore { $script:calls++; 'first' }
+        Assert-Check ($once -ceq 'first' -and $script:calls -eq 1) 'a call that succeeds is not repeated'
+        $script:calls = 0
+        $retried = Invoke-ProgramOnceMore { $script:calls++; if ($script:calls -eq 1) { throw (New-Object CrowdFleetExitCodeUnreadableException 'unreadable') } else { 'second' } }
+        Assert-Check ($retried -ceq 'second' -and $script:calls -eq 2) 'a call whose exit code could not be read is tried once more'
+        $script:calls = 0
+        $real = ''
+        try { $null = Invoke-ProgramOnceMore { $script:calls++; throw 'External command x failed (exit 1).' } } catch { $real = $_.Exception.Message }
+        Assert-Check ($real -match 'exit 1' -and $script:calls -eq 1) 'a real failure propagates at once and is not repeated'
+        $script:calls = 0
+        $twice = ''
+        try { $null = Invoke-ProgramOnceMore { $script:calls++; throw (New-Object CrowdFleetExitCodeUnreadableException 'unreadable') } } catch { $twice = $_.Exception.Message }
+        Assert-Check ($twice -match 'unreadable' -and $script:calls -eq 2) 'a code that cannot be read twice is still a failure'
+        $other = ''
+        try { $null = Invoke-ProgramOnceMore { throw (New-Object ArgumentException 'something else') } } catch { $other = $_.Exception.GetType().Name }
+        Assert-Check ($other -match 'ArgumentException') 'any other exception propagates unchanged'
+        # the real one, wrapped the way PowerShell wraps it when it crosses a function boundary
+        $script:calls = 0
+        $wrapped = Invoke-ProgramOnceMore { $script:calls++; if ($script:calls -eq 1) { try { throw (New-Object CrowdFleetExitCodeUnreadableException 'x') } catch { throw } } else { 'after-wrap' } }
+        Assert-Check ($wrapped -ceq 'after-wrap' -and $script:calls -eq 2) 'the type is recognised through PowerShell''s wrapper exceptions'
+    } finally { $ErrorActionPreference = $savedPreference }
+    foreach ($site in @("Invoke-ProgramOnceMore { Invoke-Program `$Wg @('pubkey') `$privateKey }", "Invoke-ProgramOnceMore { Invoke-Program (Get-WireGuardTool) @('pubkey') `$livePrivateKey }")) {
+        Assert-Check ($installerText.Contains($site)) "a pubkey call is repeated once when its exit code cannot be read ($($site.Substring(0, 48))...)"
+    }
+    Assert-Check (([regex]::Matches($installerText, 'Invoke-ProgramOnceMore \{').Count) -eq 2) 'only the two harmless pubkey calls repeat (a service install must never be repeated blindly)'
+    Assert-Check ($installerText.Contains('throw (New-Object CrowdFleetExitCodeUnreadableException') -and $installerText.Contains('-isnot [CrowdFleetExitCodeUnreadableException]')) 'the unreadable exit code is its own exception type, and only that type is retried'
 
     if ($IsWindows) {
         $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'

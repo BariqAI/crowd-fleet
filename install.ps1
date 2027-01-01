@@ -129,6 +129,24 @@ function Wait-CrowdProcessTree($Process, [int]$Seconds, [string]$What) {
         Start-Sleep -Seconds 1
     }
 }
+if (-not ('CrowdFleetExitCodeUnreadableException' -as [type])) {
+    Add-Type @'
+public class CrowdFleetExitCodeUnreadableException : System.Exception {
+    public CrowdFleetExitCodeUnreadableException(string message) : base(message) { }
+}
+'@
+}
+function Invoke-ProgramOnceMore([scriptblock]$Call) {
+    # For a call that is harmless to repeat, when Windows PowerShell 5.1 rarely returns no exit code for a program
+    # that has already ended: try once more, and only for that reason. Anything else propagates at once.
+    try { return & $Call }
+    catch {
+        $inner = $_.Exception
+        while ($inner.InnerException) { $inner = $inner.InnerException }
+        if ($inner -isnot [CrowdFleetExitCodeUnreadableException]) { throw }
+    }
+    return & $Call
+}
 function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
     # Runs a program, feeds it one line of text when asked, and returns what it printed. Three ways were measured on
     # Windows PowerShell 5.1, and only this one gets the exit code AND the input bytes right:
@@ -167,7 +185,11 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
         $errors = @($shell.Streams.Error | ForEach-Object { $_.ToString() })
         $shell.Dispose(); $shell = $null
         if ($errors.Count) { throw "External command $([IO.Path]::GetFileName($Exe)) could not run: $($errors -join ' ')" }
-        if (-not $started.ContainsKey('Code') -or $null -eq $started.Code) { throw "External command $([IO.Path]::GetFileName($Exe)) ended but its exit code could not be read." }
+        if (-not $started.ContainsKey('Code') -or $null -eq $started.Code) {
+            # Named so a caller can retry exactly this: Windows PowerShell 5.1 sometimes returns no exit code for a
+            # program that has already ended, even with -Wait. Never a silent pass, never an empty "exit )".
+            throw (New-Object CrowdFleetExitCodeUnreadableException "External command $([IO.Path]::GetFileName($Exe)) ended but its exit code could not be read.")
+        }
         if ($started.Code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($started.Code))." }
         if (-not (Test-Path $out)) { return '' }
         return ([IO.File]::ReadAllText($out)).Trim()
@@ -512,7 +534,7 @@ function Get-WireGuardTool {
 function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     Assert-LocalDeviceArgs $Name $Octet
     $privateKey = (Invoke-Native $Wg @('genkey') | Out-String).Trim()
-    $publicKey = Invoke-Program $Wg @('pubkey') $privateKey
+    $publicKey = Invoke-ProgramOnceMore { Invoke-Program $Wg @('pubkey') $privateKey }
     $device = [ordered]@{v = 1; id = $null; name = $Name; tunnel_ip = "10.222.0.$Octet"; wg_private_key = $privateKey; wg_public_key = $publicKey; created = [DateTimeOffset]::UtcNow.ToString('o')}
     $bytes = [Text.Encoding]::UTF8.GetBytes(($device | ConvertTo-Json -Compress))
     ConvertFrom-DeviceBytes $bytes | Out-Null
@@ -741,7 +763,7 @@ try {
     $livePrivateKey = [regex]::Match($existing, '(?m)^\s*PrivateKey\s*=\s*(\S+)\s*$').Groups[1].Value
     if ($livePrivateKey) {
         # This PC already has a tunnel identity: adopt, report and save THAT, never the one from a new or re-issued record.
-        $liveKey = Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey
+        $liveKey = Invoke-ProgramOnceMore { Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey }
         if ($device.wg_private_key -cne $livePrivateKey) {
             $script:identityNote = 'This PC already had a tunnel key, so it kept that key (the device record differed); adopt the key printed below.'
             $device = ConvertFrom-DeviceBytes ([Text.Encoding]::UTF8.GetBytes(([ordered]@{v = 1; id = $device.id; name = $device.name; tunnel_ip = $device.tunnel_ip; wg_private_key = $livePrivateKey; wg_public_key = $liveKey; created = $device.created} | ConvertTo-Json -Compress)))
