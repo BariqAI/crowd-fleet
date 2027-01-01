@@ -264,6 +264,199 @@ try {
     ${function:Write-InstallLog} = $ogLog
     Assert-Check ($script:failedSteps.Count -eq 0 -and $script:mainLog.Count -eq 2 -and $script:mainLog[0] -ceq 'OpenSSH Server: using the Windows capability.' -and $script:mainLog[1] -ceq $expected) "the completer logged the note then the result ($($script:mainLog.Count): $($script:mainLog -join ' | '))"
     Assert-Check ($script:laneState['OpenSSH Server'] -ceq $expected) "laneState holds the lane's real result ($($script:laneState['OpenSSH Server']))"
+    # A remote-desktop tool that printed no ID or kept no password used to be reported as success. The function must
+    # treat both as failures (the lane wrapper then marks it FAILED and the run says NOT FINISHED).
+    $installerText = Get-Content $installer -Raw
+    foreach ($tool in 'Install-RustDesk', 'Install-AnyDesk') {
+        $body = [regex]::Match($installerText, '(?s)function ' + $tool + '\(.*?\n\}').Value
+        $idWait = [regex]::Match($body, '(?s)\$(\w+) = Wait-Until \{[^\n]*--get-id[^\n]*\} 60\n\s*if \(-not \$(\w+)\) \{ throw')
+        Assert-Check ($idWait.Success -and $idWait.Groups[1].Value -ceq $idWait.Groups[2].Value) "$tool fails when no ID appears (the wait result is used)"
+        Assert-Check (-not [regex]::IsMatch($body, '\[void\]\(Wait-Until \{[^\n]*--get-id')) "$tool no longer discards the ID wait result"
+        # The two tools have different contracts, so each is checked on its own terms, with the parser rather than a regex.
+        # RustDesk --password exits 0 whether or not it worked: the outcome of the call must be captured, then guarded.
+        # AnyDesk --set-password fails with a non-zero exit (9011 when its service is not up): every failure must end in throw.
+        $tok2 = $err2 = $null
+        $fnAst = [Management.Automation.Language.Parser]::ParseInput($body, [ref]$tok2, [ref]$err2)
+        Assert-Check ($err2.Count -eq 0) "$tool parses"
+        $assignments = @($fnAst.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] }, $true))
+        # Find the `if (...) { throw '...password...' }` guard, then the variable its condition tests: that variable is the
+        # recorded outcome of the password call, and it must come from an assignment inside the function.
+        $outcome = ''
+        foreach ($if in @($fnAst.FindAll({ param($n) $n -is [Management.Automation.Language.IfStatementAst] }, $true))) {
+            $bodyThrows = @($if.Clauses[0].Item2.Statements | Where-Object { $_ -is [Management.Automation.Language.ThrowStatementAst] -and $_.Extent.Text -match 'password' })
+            if ($bodyThrows.Count) { $outcome = [regex]::Match($if.Clauses[0].Item1.Extent.Text, '\$(?:(?:script|local|global):)?([A-Za-z_]\w*)').Groups[1].Value; break }
+        }
+        Assert-Check (-not [string]::IsNullOrWhiteSpace($outcome)) "$tool has an if/throw guard about the password"
+        $assigned = @($assignments | Where-Object { $_.Left -is [Management.Automation.Language.VariableExpressionAst] -and (($_.Left.Extent.Text -replace '^\$', '') -replace '^script:', '') -ceq $outcome })
+        Assert-Check ($assigned.Count -ge 2) "$tool records the outcome of the password call in a variable before guarding on it ($outcome)"
+        # The failure must be reachable on every path: a return statement may not be preceded by an unguarded failure note.
+        Assert-Check (-not [regex]::IsMatch($body, '(?m)^\s*return .*\$(note|lastFailure|script:\w*Note)')) "$tool never returns a success line carrying an unreported password failure"
+        Assert-Check (-not [regex]::IsMatch($body, "WARNING password not set")) "$tool no longer reports an unset password as a warning inside a success line"
+    }
+    # The idiom itself: Wait-Until returns $false at its deadline, and a caller must be able to see that.
+    $script:idProbe = ''
+    $found = Wait-Until { $script:idProbe = ''; $script:idProbe -match '\A[0-9]{6,}\z' } 1
+    Assert-Check (-not $found) 'Wait-Until reports that a condition never became true'
+    $script:hit = 0
+    $found = Wait-Until { $script:hit++; $script:hit -ge 2 } 10
+    Assert-Check ($found -and $script:hit -ge 2) 'Wait-Until reports success when the condition becomes true'
+    # RustDesk's own contract (1.5.5 src/core_main.rs): --password prints "Done!" or an error and exits 0 in both cases.
+    $rustBody = [regex]::Match($installerText, '(?s)function Install-RustDesk\(.*?\n\}').Value
+    Assert-Check ($rustBody.Contains("-match 'Done!'")) 'the RustDesk password is confirmed by the Done! reply, not by the exit code'
+    # sshd_config is written as UTF-8 without BOM. Windows PowerShell 5.1 reads a BOM-less file as the system code page,
+    # so a non-ASCII admin group name would be corrupted on every rerun. The installer must use ReadAllText (UTF-8).
+    $utf8Path = Join-Path $temp 'sshd_utf8.conf'
+    $group = "Администраторы"
+    Write-Utf8 $utf8Path ("Match Group $group`r`n    AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys`r`n")
+    $once = Set-SshdText ([IO.File]::ReadAllText($utf8Path)) $group
+    Assert-Check ([regex]::Matches($once, '(?im)^Match Group ').Count -eq 1) 'a UTF-8 sshd_config with a non-ASCII group name is rewritten into one admin block'
+    Assert-Check ((Set-SshdText $once $group) -ceq $once) 'the rewrite of a non-ASCII admin block is idempotent'
+    $readLine = [regex]::Match($installerText, '(?m)^\s*if \(Test-Path \$sshdConfig\).*sshd_config_default.*$').Value
+    if (-not $readLine) { $readLine = [regex]::Match($installerText, '(?m)^.*elseif \(Test-Path \$default\).*$', 'IgnoreCase').Value }
+    Assert-Check ($readLine.Contains('[IO.File]::ReadAllText($sshdConfig)') -and $readLine.Contains('[IO.File]::ReadAllText($default)')) 'the installer reads sshd_config as UTF-8 (ReadAllText), never with Get-Content'
+    $errors2 = $null; $tokens2 = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens2, [ref]$errors2)
+    Assert-Check ($errors2.Count -eq 0) 'install.ps1 parses after the hardening edits'
+    # Run 53059638581: an `auto` rerun on a PC installed from the MSI re-installed the Windows capability over the working
+    # sshd, which replaced the service mid-run ("marked for deletion") and failed the lane. A working sshd service must win.
+    $script:fakeServicePath = 'C:\Program Files\OpenSSH\sshd.exe'; $script:fakeExeExists = $true
+    $script:capabilityCalls = @()
+    function Get-CimInstance([string]$ClassName, [string]$Filter, [string]$Namespace) {
+        if ($ClassName -eq 'Win32_Service') { return [pscustomobject]@{Name = 'sshd'; PathName = "`"$script:fakeServicePath`" -f sshd_config"} }
+        throw "unexpected Get-CimInstance $ClassName"
+    }
+    function Test-Path { param($Path, [switch]$LiteralPath, $PathType) if ("$Path" -like '*sshd.exe') { return $script:fakeExeExists }; Microsoft.PowerShell.Management\Test-Path @PSBoundParameters }
+    function Get-WindowsCapability { param([switch]$Online, [string]$Name) $script:capabilityCalls += $Name; return [pscustomobject]@{Name = $Name; State = 'NotPresent'} }
+    function Add-WindowsCapability { param([switch]$Online, [string]$Name) $script:capabilityCalls += "ADD $Name"; throw 'must not be called' }
+    $savedWindir = $env:WINDIR; $env:WINDIR = if ($IsWindows) { $env:WINDIR } else { '/w/Windows' }   # Join-Path needs it; unset on Linux
+    $expectedDir = Split-Path -Parent $script:fakeServicePath
+    $script:inLane = $true   # the installer only calls this inside a lane, where log notes go to the Information stream
+    try {
+        $kept = @(); $keptError = ''
+        try { $kept = @(Install-OpenSSHServer $temp 'auto') } catch { $keptError = $_.Exception.Message }
+        Assert-Check (-not $keptError -and $kept.Count -eq 1 -and $kept[0] -ceq $expectedDir -and $script:capabilityCalls.Count -eq 0) "a rerun keeps the sshd the service already runs and touches no capability (result: $($kept -join ' | ') $keptError; capability calls: $($script:capabilityCalls -join ','))"
+        $script:fakeExeExists = $false
+        try { $null = Install-OpenSSHServer $temp 'auto' } catch { }   # it goes on to download, which this test does not provide
+        Assert-Check ($script:capabilityCalls.Count -ge 1) 'with no working sshd service the normal capability/MSI path runs'
+    } finally {
+        Remove-Item function:Get-CimInstance, function:Test-Path, function:Get-WindowsCapability, function:Add-WindowsCapability -ErrorAction SilentlyContinue
+        $env:WINDIR = $savedWindir; $script:inLane = $false
+    }
+    Assert-Check ($null -ne (Get-Command Get-InstalledOpenSSH -ErrorAction SilentlyContinue)) 'Get-InstalledOpenSSH helper is defined'
+    # Run 53059638581: the MSI's own inbound rule for sshd.exe (GUID name, Private profile, any source) left port 22 open
+    # to the LAN. The firewall step must close rules that admit traffic to an OpenSSH sshd program and nothing else.
+    $installerText = Get-Content $installer -Raw
+    $fwBody = [regex]::Match($installerText, '(?s)function Set-FleetFirewall\(.*?\n\}\n').Value
+    $fwBodyNoComments = ($fwBody -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    Assert-Check ($fwBodyNoComments -match "Program" -and $fwBodyNoComments -match "sshd\\\.exe") 'the firewall step looks for rules by the OpenSSH program'
+    Assert-Check ($fwBodyNoComments -match "Name -like 'CrowdFleet-\*'") 'the firewall step never disables CrowdFleet''s own rules'
+    Assert-Check ($fwBodyNoComments -match "Direction Inbound -Enabled True -Action Allow") 'only enabled inbound allow rules are considered'
+    $pattern = [regex]::Match($fwBody, "(?m)^\s*return \`$program -match '(.+)'\s*$").Groups[1].Value
+    Assert-Check ($pattern -and 'C:\Program Files\OpenSSH\sshd.exe' -match $pattern -and '%SystemRoot%\system32\OpenSSH\sshd.exe' -match $pattern) 'the program pattern matches both the MSI and the capability sshd path'
+    Assert-Check ($pattern -and 'C:\Program Files\OpenSSH\ssh.exe' -notmatch $pattern -and 'C:\Windows\System32\svchost.exe' -notmatch $pattern) 'the program pattern leaves other programs alone'
+    # The PC's identity must have ONE source of truth: the tunnel. crowd.conf keeps its own key when it exists, so a
+    # lost or re-issued device record used to make the adopt line print a key the PC never uses (no handshake, no error).
+    $deviceDir = Join-Path $temp 'identity'; New-Item -ItemType Directory -Path $deviceDir | Out-Null
+    # Save-Device protects the file with Windows ACLs. On Linux there is no Get-Acl, so for these few assertions only,
+    # stand in a no-op protector; the real one runs in every Windows job of this workflow.
+    $realProtect = ${function:Protect-FleetPath}
+    if (-not $IsWindows) { ${function:Protect-FleetPath} = { param([string]$Path, [switch]$UsersRead) } }
+    $recordA = [ordered]@{v = 1; id = $null; name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_private_key = ('A' * 43) + '='; wg_public_key = ('B' * 43) + '='; created = [DateTimeOffset]::UtcNow.ToString('o')}
+    $bytesA = [Text.Encoding]::UTF8.GetBytes(($recordA | ConvertTo-Json -Compress))
+    $savedA = Join-Path $deviceDir 'device.json'
+    Save-Device $savedA $bytesA
+    Assert-Check ([IO.File]::ReadAllText($savedA) -ceq [Text.Encoding]::UTF8.GetString($bytesA) -and -not (Test-Path "$savedA.new")) 'Save-Device writes exactly the record and leaves no temp file'
+    Save-Device $savedA $bytesA
+    Assert-Check ([IO.File]::ReadAllText($savedA) -ceq [Text.Encoding]::UTF8.GetString($bytesA)) 'Save-Device can replace an existing record'
+    $recordB = [ordered]@{v = 1; id = $null; name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_private_key = ('C' * 43) + '='; wg_public_key = ('D' * 43) + '='; created = $recordA.created}
+    Save-Device $savedA ([Text.Encoding]::UTF8.GetBytes(($recordB | ConvertTo-Json -Compress)))
+    Assert-Check ((ConvertFrom-DeviceBytes ([IO.File]::ReadAllBytes($savedA))).wg_public_key -ceq $recordB.wg_public_key) 'Save-Device replaces the record with the new one'
+    Assert-Throws { Save-Device $savedA ([Text.Encoding]::UTF8.GetBytes('')) } 'Save-Device refuses to write an empty record'
+    Assert-Check ((ConvertFrom-DeviceBytes ([IO.File]::ReadAllBytes($savedA))).wg_public_key -ceq $recordB.wg_public_key) 'a refused save leaves the previous record intact'
+    # An empty saved record is treated as absent, so "run the same command again" recovers with -Name/-Octet.
+    [IO.File]::WriteAllBytes($savedA, [byte[]]@())
+    $script:wgCalls = @()
+    function Get-WireGuardTool { 'wg' }
+    function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) { $script:wgCalls += 'new'; return [Text.Encoding]::UTF8.GetBytes(($recordA | ConvertTo-Json -Compress)) }
+    try {
+        $r = Resolve-Device '' '' 'https://example.invalid' $savedA 'pc-a' 120
+        Assert-Check ($script:wgCalls.Count -eq 1 -and $r.Generated) 'an empty saved device record is treated as absent'
+    } finally { Remove-Item function:Get-WireGuardTool, function:New-LocalDeviceBytes -ErrorAction SilentlyContinue }
+    # The main body keeps the PC's own tunnel key when the record differs, and reports THAT key.
+    $installerText = Get-Content $installer -Raw
+    $mainBody = $installerText.Substring($installerText.IndexOf('$resolved = Resolve-Device'))
+    $mainBody = $mainBody.Substring(0, $mainBody.IndexOf('$sshLane = Start-InstallLane'))
+    Assert-Check ($mainBody -match "Invoke-Program \(Get-WireGuardTool\) @\('pubkey'\)" -and $mainBody -match 'wg_public_key = \$liveKey') 'the reported public key is derived from the tunnel''s private key'
+    $iLive = $mainBody.IndexOf('wg_public_key = $liveKey'); $iSave = $mainBody.IndexOf('Save-Device $saved $resolved.Bytes'); $iBytes = $mainBody.IndexOf('$resolved.Bytes = [Text.Encoding]::UTF8.GetBytes')
+    Assert-Check ($iLive -ge 0 -and $iBytes -gt $iLive -and $iSave -gt $iBytes) "the record is re-serialised from the aligned device and saved after (order: $iLive < $iBytes < $iSave)"
+    Assert-Check ($mainBody.Contains('Write-InstallLog $script:identityNote') -and $mainBody.IndexOf('Write-InstallLog $script:identityNote') -gt $mainBody.IndexOf('$script:logging = $true')) 'the kept-key note is logged where it reaches install.log and the report'
+    $confText = "[Interface]`r`nPrivateKey = $('A' * 43)=`r`nAddress = 10.222.0.121/32`r`n`r`n[Peer]`r`nPublicKey = $('B' * 43)=`r`nEndpoint = hub.example.com:51820`r`nAllowedIPs = 10.222.0.1/32`r`nPersistentKeepalive = 25`r`n"
+    $confPath = Join-Path $deviceDir 'crowd.conf'; [IO.File]::WriteAllText($confPath, $confText)
+    $existing = Get-Content $confPath -Raw
+    $cfg = [pscustomobject]@{hub_public_key = ('B' * 43) + '='; hub_endpoint = 'hub.example.com:51820'; hub_tunnel_ip = '10.222.0.1'}
+    $dev = [pscustomobject]$recordB   # the record says key C, the conf says key A
+    $tunnelText = Get-CrowdConf $cfg $dev $existing
+    $keyA = ('A' * 43) + '='
+    Assert-Check ($tunnelText.Contains("PrivateKey = $keyA") -and $tunnelText.Contains('Address = 10.222.0.121/32') -and -not $tunnelText.Contains($recordB.wg_private_key)) 'Get-CrowdConf keeps the tunnel''s own key and address (existing behaviour, the reason the record must follow)'
+    Assert-Check ($dev.wg_public_key -cne $recordA.wg_public_key) 'before alignment the record and the tunnel disagree (the setup of the bug)'
+    ${function:Protect-FleetPath} = $realProtect
+    # A slow or hung RustDesk/AnyDesk used to hold back the self-repair agent and every report. The agent and the first
+    # report must not depend on them.
+    $installerText = Get-Content $installer -Raw
+    $tail = $installerText.Substring($installerText.IndexOf('$remoteLanes = @()'))
+    $iAgent = $tail.IndexOf("Invoke-InstallStep 'Self-repair agent'"); $iRemoteWait = $tail.IndexOf('foreach ($lane in $remoteLanes) { Complete-InstallLane $lane }')
+    $iFirstReport = $tail.IndexOf("Send-Report 'ready, Docker still installing'"); $iReadyReport = $tail.IndexOf("Send-Report 'ready'")
+    $iFirstReport = if ($iReadyReport -ge 0 -and $iFirstReport -ge 0) { [Math]::Min($iReadyReport, $iFirstReport) } else { [Math]::Max($iReadyReport, $iFirstReport) }
+    Assert-Check ($iAgent -ge 0 -and $iRemoteWait -gt $iAgent) "the agent is registered before the installer waits for RustDesk and AnyDesk (agent $iAgent, wait $iRemoteWait)"
+    Assert-Check ($iRemoteWait -ge 0 -and $iFirstReport -gt $iRemoteWait) "the remote-desktop lanes are still waited for, before the first report (wait $iRemoteWait, report $iFirstReport)"
+    Assert-Check ([regex]::Matches($tail, 'foreach \(\$lane in \$remoteLanes\) \{ Complete-InstallLane \$lane \}').Count -eq 1) 'the remote-desktop lanes are completed exactly once'
+    Assert-Check ($tail.Contains("} else { Send-Report 'ready' }")) 'a first report is sent even when Docker is skipped'
+    # The tunnel never comes back by itself after a boot without network (proven on Windows), so the startup retries
+    # must outlive a slow Wi-Fi join.
+    Assert-Check ($installerText.Contains('-RepetitionDuration (New-TimeSpan -Hours 2)')) 'the agent startup retries run for two hours'
+    Assert-Check (-not $installerText.Contains('-RepetitionDuration (New-TimeSpan -Minutes 30)')) 'the 30-minute startup window is gone'
+    # The report now carries the tunnel state, and those fields must never be able to stop the report.
+    $reportBody = [regex]::Match($installerText, '(?s)function Send-Report\(.*?\n\}\n').Value
+    Assert-Check ($reportBody.Contains('tunnel = ') -and $reportBody.Contains('tunnel_handshakes = ')) 'the report describes the tunnel'
+    foreach ($field in 'tunnel = ', 'tunnel_handshakes = ') {
+        $line = ($reportBody -split "`n" | Where-Object { $_.Contains($field) }) -join ''
+        Assert-Check ($line -match 'try \{.*\} catch \{') "report field '$($field.Trim())' is best-effort (wrapped in try/catch)"
+    }
+    $script:sent = @()
+    function Invoke-RestMethod([string]$Uri, [string]$Method, $Body, [string]$ContentType, [int]$TimeoutSec) { $script:sent += $Body }
+    # Only the tunnel service is missing here; sshd resolves, as on a PC where the tunnel failed.
+    function Get-Service { param($Name, $ErrorAction) if ($Name -eq 'sshd') { return [pscustomobject]@{Name = 'sshd'; Status = 'Running'} } else { throw "Cannot find any service with service name '$Name'." } }
+    function Get-NetIPAddress { param($AddressFamily, $ErrorAction) }
+    function Get-CimInstance([string]$ClassName, [string]$Filter) { if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{Caption = 'Test OS'} }; return $null }
+    function Get-ConsoleUser { 'TEST\user' }
+    $savedVars = @{root = $root; ReportUrl = $ReportUrl; Base = $Base}
+    $root = $temp; $ReportUrl = 'https://report.example.invalid'
+    $script:logging = $false; $script:failedSteps = @(); $script:laneState = @{}
+    $device = [pscustomobject]@{name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_public_key = ('B' * 43) + '='}
+    $password = 'x'
+    $script:mainLog = @(); $ogLog2 = ${function:Write-InstallLog}; ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
+    try {
+        Send-Report 'ready'
+        Assert-Check ($script:sent.Count -eq 1) "a report is still sent when the tunnel service is missing (log: $($script:mainLog -join ' | '))"
+        $sealed = $script:sent[0] | ConvertFrom-Json
+        Assert-Check ($sealed.v -eq 1 -and $sealed.key -and $sealed.iv -and $sealed.data -and $sealed.mac -and -not ($script:sent[0] -match 'pc-a')) 'the sent report is sealed (all five parts present, the PC name not readable)'
+        $env:INBOX_PEM = $keyFile
+        $opened = $script:sent[0] | python3 (Join-Path $repo 'hub/cf-inbox') --decrypt-stdin | ConvertFrom-Json
+        Assert-Check ($opened.stage -ceq 'ready' -and $opened.tunnel -ceq 'Missing' -and $opened.tunnel_handshakes -ceq 'unknown' -and $opened.name -ceq 'pc-a') "the report carries the tunnel state ($($opened.tunnel) / $($opened.tunnel_handshakes)) and the PC identity"
+        Assert-Check ($opened.PSObject.Properties.Name -contains 'adopt' -and $opened.adopt -match 'cf-device adopt pc-a') 'the report still carries the adopt line'
+    } finally {
+        ${function:Write-InstallLog} = $ogLog2
+        Remove-Item function:Invoke-RestMethod, function:Get-Service, function:Get-NetIPAddress, function:Get-CimInstance, function:Get-ConsoleUser -ErrorAction SilentlyContinue
+        $root = $savedVars.root; $ReportUrl = $savedVars.ReportUrl
+    }
+    # The tunnel is the operator's only way in. A service that started and then exited used to be reported as success.
+    $iStartAll = 0; $startLine = 'if ((Get-Service $service).Status -eq ''Running'') { Restart-Service $service } else { Start-Service $service }'
+    Assert-Check ($installerText.Contains($startLine)) 'the tunnel lane starts the tunnel service (anchor found)'
+    $afterStart = $installerText.Substring($installerText.IndexOf($startLine) + $startLine.Length)
+    $laneEnd = $afterStart.IndexOf("`n    }`n")
+    $afterStart = $afterStart.Substring(0, $laneEnd)
+    Assert-Check ($afterStart.Contains("if (`$tunnelState.Status -ne 'Running') { throw")) 'the tunnel lane fails when the service is not running a moment after it starts'
+    Assert-Check ($afterStart -match 'Start-Sleep -Seconds [1-9]') 'the tunnel lane waits before that check, like the sshd check'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"

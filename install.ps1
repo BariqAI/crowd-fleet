@@ -134,6 +134,14 @@ function Get-CrowdConf($Config, $Device, [string]$Existing) {
 }
 function Set-FleetFirewall([string]$HubIP, [switch]$Force) {
     Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    # The MSI build adds its own inbound rule for sshd.exe (a GUID name, Private profile, any source), which left
+    # port 22 open to the LAN. Close every rule that admits traffic to an OpenSSH sshd program, whatever it is called;
+    # a site's own rules for other programs are not ours to touch.
+    Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object {
+        if ($_.Name -like 'CrowdFleet-*') { return $false }
+        $program = "$($_ | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)"
+        return $program -match '(?i)\\OpenSSH\\sshd\.exe$'
+    } | Disable-NetFirewallRule | Out-Null
     Get-NetFirewallRule -Name 'RemoteDesktop-*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
     foreach ($entry in @(@('SSH', 22), @('RDP', 3389))) {
         $name = "CrowdFleet-$($entry[0])-HubOnly"; $port = $entry[1]
@@ -240,6 +248,9 @@ function Send-Report([string]$Stage) {
             windows = "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
             lan_ips = (@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notmatch '\A(127|169\.254)\.' } | ForEach-Object { $_.IPAddress }) -join ', ')
             tunnel_ip = $device.tunnel_ip; wg_public_key = $device.wg_public_key; sshd = "$($sshd.Status)"
+            # Information about the tunnel, the operator's only way in. Best effort: a diagnostic must never stop the report.
+            tunnel = "$(try { Get-Service 'WireGuardTunnel$crowd' -ErrorAction Stop | ForEach-Object { $_.Status } } catch { 'Missing' })"
+            tunnel_handshakes = "$(try { "$(@(Invoke-Native "$env:ProgramFiles\WireGuard\wg.exe" @('show', 'crowd', 'latest-handshakes')) -join ' ')" } catch { 'unknown' })"
             rustdesk = $script:laneState['RustDesk']; anydesk = $script:laneState['AnyDesk']; docker = $script:laneState['Docker']; remote_password = $password
             adopt = "hub/cf-device adopt $($device.name) $($device.wg_public_key) $("$($device.tunnel_ip)".Split('.')[-1]) --run"; log = $log
         }
@@ -260,8 +271,23 @@ function Invoke-WithRetry([scriptblock]$Action, [int]$Tries = 3, [int]$DelaySeco
         catch { if ($attempt -ge $Tries) { throw }; Start-Sleep -Seconds $DelaySeconds }
     }
 }
+function Get-InstalledOpenSSH {
+    # The folder of the sshd.exe the sshd SERVICE runs, when that file really exists.
+    $service = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
+    if (-not $service -or -not $service.PathName) { return $null }
+    $exe = if ($service.PathName -match '^"([^"]+)"') { $Matches[1] } else { $service.PathName.Split(' ')[0] }
+    if ($exe) { $exe = [Environment]::ExpandEnvironmentVariables($exe) }
+    if ($exe -and (Test-Path -LiteralPath $exe)) { return (Split-Path -Parent $exe) }
+    return $null
+}
 function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
     $system = Join-Path $env:WINDIR 'System32\OpenSSH'
+    # A rerun must never replace a working OpenSSH: installing the capability over the MSI tears the sshd service
+    # down mid-run ("marked for deletion"), and it also made every rerun depend on the network.
+    if ($Source -eq 'auto') {
+        $installed = Get-InstalledOpenSSH
+        if ($installed) { Write-InstallLog "OpenSSH Server: already installed; keeping $installed."; return $installed }
+    }
     if ($Source -ne 'msi') {
         try {
             $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
@@ -347,7 +373,7 @@ function Resolve-Device([string]$Id, [string]$Blob, [string]$Base, [string]$Save
             $encoded += '=' * ((4 - $encoded.Length % 4) % 4)
             $bytes = [Convert]::FromBase64String($encoded)
         } catch { throw 'Invalid -Blob base64url encoding.' }
-    } elseif (Test-Path -LiteralPath $Saved) { $bytes = [IO.File]::ReadAllBytes($Saved) }
+    } elseif ((Test-Path -LiteralPath $Saved) -and (Get-Item -LiteralPath $Saved).Length) { $bytes = [IO.File]::ReadAllBytes($Saved) }
     else {
         Assert-LocalDeviceArgs $Name $Octet
         $bytes = New-LocalDeviceBytes $Name $Octet (Get-WireGuardTool)
@@ -412,9 +438,13 @@ function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     return ,$bytes
 }
 function Save-Device([string]$Path, [byte[]]$Bytes) {
-    if (-not (Test-Path $Path)) { Write-Utf8 $Path '' }
+    ConvertFrom-DeviceBytes $Bytes | Out-Null
+    $new = "$Path.new"
+    Write-Utf8 $new ''
+    [IO.File]::WriteAllBytes($new, $Bytes)
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($new, $Path, [NullString]::Value) } else { Move-Item -LiteralPath $new -Destination $Path }
+    # Set the ACL on the file that now carries the key, whatever the replace kept.
     Protect-FleetPath $Path
-    [IO.File]::WriteAllBytes($Path, $Bytes)
 }
 function Write-PeerInstructions($Device) {
     $octet = $Device.tunnel_ip.Split('.')[-1]
@@ -516,10 +546,14 @@ function Install-RustDesk([string]$Password) {
     if (-not (Wait-Until { Get-Service RustDesk -ErrorAction SilentlyContinue } 60)) { Invoke-Program $exe @('--install-service') | Out-Null }
     Set-Service RustDesk -StartupType Automatic
     Start-Service RustDesk
-    # The elevated CLI writes the service profile, which covers the sign-in screen too.
-    Invoke-Program $exe @('--password', $Password) | Out-Null
+    # The elevated CLI writes the service profile, which covers the sign-in screen too. RustDesk exits 0 whether
+    # or not it set the password, so only its own "Done!" counts; the service can be slow to answer just after it starts.
+    $script:rustdeskSet = $false
+    [void](Wait-Until { try { $script:rustdeskSet = (Invoke-Program $exe @('--password', $Password)) -match 'Done!' } catch { $script:rustdeskSet = $false }; $script:rustdeskSet } 60)
+    if (-not $script:rustdeskSet) { throw 'RustDesk did not accept the password; it would be unreachable with the one shown.' }
     $script:rustdeskId = ''
-    [void](Wait-Until { $script:rustdeskId = Invoke-Program $exe @('--get-id'); $script:rustdeskId -match '\A[0-9 ]{6,}\z' } 60)
+    $idFound = Wait-Until { $script:rustdeskId = Invoke-Program $exe @('--get-id'); $script:rustdeskId -match '\A[0-9 ]{6,}\z' } 60
+    if (-not $idFound) { throw 'RustDesk printed no ID; the operator could not connect.' }
     return $script:rustdeskId
 }
 function Install-AnyDesk([string]$Password) {
@@ -542,14 +576,18 @@ function Install-AnyDesk([string]$Password) {
         if ((Get-Service AnyDesk).Status -ne 'Running') { Start-Service AnyDesk -ErrorAction SilentlyContinue }
     }
     $serviceUp = Wait-Until { (Get-Service AnyDesk -ErrorAction SilentlyContinue).Status -eq 'Running' } 45
-    $note = if ($serviceUp) { ' (WARNING password not set after retries)' } else { ' (WARNING password not set: AnyDesk service did not start)' }
-    for ($attempt = 0; $attempt -lt 3 -and $serviceUp; $attempt++) {
-        try { Invoke-Program $exe @('--set-password') $Password | Out-Null; $note = ''; break }
-        catch { Start-Sleep -Seconds 3 }
-    }
+    if (-not $serviceUp) { throw 'The AnyDesk service did not start; AnyDesk would be unreachable.' }
+    $script:anydeskSet = $false; $script:anydeskWhy = ''
+    [void](Wait-Until {
+        try { Invoke-Program $exe @('--set-password') $Password | Out-Null; $script:anydeskSet = $true }
+        catch { $script:anydeskWhy = $_.Exception.Message }
+        $script:anydeskSet
+    } 60)
+    if (-not $script:anydeskSet) { throw "AnyDesk did not accept the password ($script:anydeskWhy); it would be unreachable with the one shown." }
     $script:anydeskId = ''
-    [void](Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60)
-    return $script:anydeskId + $note
+    $idFound = Wait-Until { $script:anydeskId = Invoke-Program $exe @('--get-id'); $script:anydeskId -match '\A[0-9]{6,}\z' } 60
+    if (-not $idFound) { throw 'AnyDesk printed no ID; the operator could not connect.' }
+    return $script:anydeskId
 }
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
@@ -589,11 +627,27 @@ try {
     $config = ConvertFrom-FleetConfig $configBytes
     $existing = ''
     if (Test-Path $conf) { $existing = Get-Content $conf -Raw }
+    $livePrivateKey = [regex]::Match($existing, '(?m)^\s*PrivateKey\s*=\s*(\S+)\s*$').Groups[1].Value
+    if ($livePrivateKey) {
+        # This PC already has a tunnel identity: adopt, report and save THAT, never the one from a new or re-issued record.
+        $liveKey = Invoke-Program (Get-WireGuardTool) @('pubkey') $livePrivateKey
+        if ($device.wg_private_key -cne $livePrivateKey) {
+            $script:identityNote = 'This PC already had a tunnel key, so it kept that key (the device record differed); adopt the key printed below.'
+            $device = ConvertFrom-DeviceBytes ([Text.Encoding]::UTF8.GetBytes(([ordered]@{v = 1; id = $device.id; name = $device.name; tunnel_ip = $device.tunnel_ip; wg_private_key = $livePrivateKey; wg_public_key = $liveKey; created = $device.created} | ConvertTo-Json -Compress)))
+        }
+    }
     $tunnel = Get-CrowdConf $config $device $existing
+    if ($existing) {
+        # Get-CrowdConf keeps the address in crowd.conf as well; the record must say the same.
+        $liveAddress = [regex]::Match($existing, '(?m)^\s*Address\s*=\s*(\S+?)/32\s*$').Groups[1].Value
+        if ($liveAddress -and $device.tunnel_ip -cne $liveAddress) { $device.tunnel_ip = $liveAddress }
+    }
+    $resolved.Bytes = [Text.Encoding]::UTF8.GetBytes((($device | Select-Object v, id, name, tunnel_ip, wg_private_key, wg_public_key, created) | ConvertTo-Json -Compress))
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     Protect-FleetPath $root
     Save-Device $saved $resolved.Bytes
     $script:logging = $true
+    if ($script:identityNote) { Write-InstallLog $script:identityNote }
     Write-InstallLog 'Device and signed config validated; applying installation.'
     $password = Get-RemotePassword $root $device
     Write-InstallLog 'Installing OpenSSH Server, WireGuard, RustDesk and AnyDesk at the same time; this can take several minutes.'
@@ -608,7 +662,7 @@ try {
         $sshd = Join-Path $bin 'sshd.exe'
         $default = Join-Path $bin 'sshd_config_default'
         $text = ''
-        if (Test-Path $sshdConfig) { $text = Get-Content $sshdConfig -Raw } elseif (Test-Path $default) { $text = Get-Content $default -Raw }
+        if (Test-Path $sshdConfig) { $text = [IO.File]::ReadAllText($sshdConfig) } elseif (Test-Path $default) { $text = [IO.File]::ReadAllText($default) }
         $keygen = Join-Path $bin 'ssh-keygen.exe'
         Invoke-Native $keygen @('-A') | Out-Null
         Write-Utf8 $sshdConfig (Set-SshdText $text (Get-AdminGroupName))
@@ -662,6 +716,11 @@ try {
         # Windows itself restarts a tunnel that exited; WireGuard for Windows does not retry a failed start.
         Invoke-Native sc.exe @('failure', $service, 'reset=', '86400', 'actions=', 'restart/30000/restart/30000/restart/60000') | Out-Null
         if ((Get-Service $service).Status -eq 'Running') { Restart-Service $service } else { Start-Service $service }
+        # Like sshd: prove it is still up a moment later. The tunnel is the operator's only way in, and a service that
+        # starts and then exits used to be reported as success.
+        Start-Sleep -Seconds 3
+        $tunnelState = Get-Service $service
+        if ($tunnelState.Status -ne 'Running') { throw "The tunnel service started and then stopped ($($tunnelState.Status)). $((Get-WinEvent -LogName 'WireGuard' -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }) -join ' | ')" }
     }
     $remoteLanes = @()
     if ($config.features.rustdesk) { $remoteLanes += Start-InstallLane 'RustDesk' @{root = $root; password = $password} { Invoke-WithRetry { "RustDesk: ID $(Install-RustDesk $password)" } } }
@@ -703,7 +762,8 @@ try {
     Write-InstallLog "RDP: $script:rdpState"
     # A sleeping PC cannot be reached; on battery Windows keeps its own settings.
     foreach ($setting in @('standby-timeout-ac', 'hibernate-timeout-ac')) { try { Invoke-Native powercfg.exe @('/change', $setting, '0') | Out-Null } catch { Write-InstallLog "WARNING powercfg $setting failed." } }
-    foreach ($lane in $remoteLanes) { Complete-InstallLane $lane }
+    # RustDesk and AnyDesk are waited for AFTER the agent and the first report: a slow or hung remote tool must not
+    # hold back the PC's own self-healing, or leave the operator with no report.
     $script:agentReady = $false
     Invoke-InstallStep 'Self-repair agent' {
         [IO.File]::WriteAllBytes((Join-Path $root 'config.json'), $configBytes)
@@ -716,11 +776,12 @@ try {
         } catch { $script:failedSteps += 'Self-repair agent'; Write-InstallLog "ERROR Agent installation: $($_.Exception.Message)" }
         if ($script:agentReady) {
             $action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $agent + '" -Base "' + $Base + '"')
-            # At boot the network is often not up yet and WireGuard for Windows resolves the endpoint only once,
-            # so the startup trigger retries every 2 minutes for half an hour; the hourly trigger carries updates.
+            # At boot the network is often not up yet, and a tunnel whose endpoint name cannot be resolved never
+            # starts again by itself (proven on Windows: Windows' own service recovery does not retry a failed start).
+            # So the startup trigger retries every 2 minutes for two hours; the hourly trigger carries updates afterwards.
             $startup = New-ScheduledTaskTrigger -AtStartup
             $startup.Delay = 'PT20S'
-            $startup.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Minutes 30)).Repetition
+            $startup.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Hours 2)).Repetition
             $triggers = @($startup, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 1)))
             $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
             $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -741,12 +802,14 @@ try {
             Write-InstallLog 'Firewall ON for Domain, Public and Private; access restricted to the hub.'
         }
     }
+    foreach ($lane in $remoteLanes) { Complete-InstallLane $lane }
+    if (-not $device.id) { Write-PeerInstructions $device }
     if ($dockerLane) {
-        if (-not $device.id) { Write-PeerInstructions $device }
+        # The PC is reachable and adopted from here on; Docker is the only thing still running.
         Send-Report 'ready, Docker still installing'
         Write-InstallLog 'This PC can be adopted now. Keep this window open: WSL2 and Docker are still installing.'
         Complete-InstallLane $dockerLane
-    }
+    } else { Send-Report 'ready' }
     $tunnelIP = [regex]::Match($tunnel, '(?m)^Address = ([^/]+)/32').Groups[1].Value
     Write-InstallLog "Hostname: $env:COMPUTERNAME`nTunnel IP: $tunnelIP`nRun from ftower: ssh -J debian@84.13.147.220 $env:USERNAME@$tunnelIP`nAgent task: CrowdFleet-Agent (verified install: $script:agentReady)`nRDP: $script:rdpState`n$($script:laneState['Docker'])`n$($script:laneState['RustDesk'])`n$($script:laneState['AnyDesk'])`nRemote password (RustDesk and AnyDesk): $password`nNever sleeps on AC power."
     # Locally generated identities have no id; print on every run so a resumed install can still be adopted.
