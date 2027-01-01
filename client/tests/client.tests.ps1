@@ -179,6 +179,10 @@ try {
         Assert-Check ($od -match 'k   =  \\n' -and $od -notmatch '\\r') 'stdin to programs is the exact text plus LF, no CR'
         Assert-Check ((Invoke-Program '/bin/echo' @('two words', 'x')) -ceq 'two words x') 'program arguments with spaces stay one argument'
         Assert-Throws { Invoke-Program '/bin/false' @() } 'program exit code is checked'
+        Assert-Check ((Invoke-Program '/bin/echo' @('a"b', 'c')) -ceq 'a"b c') 'an argument with a quote in it arrives intact'
+        # (An empty argument cannot be passed through Start-Process's single-string ArgumentList on every runtime;
+        # no call in the installer uses one.)
+        Assert-Check ((Invoke-Program '/bin/echo' @('two words', 'and more', 'x')) -ceq 'two words and more x') 'several arguments with spaces stay separate'
         $shell = (Get-Process -Id $PID).Path
         $pasted = "& ([scriptblock]::Create([IO.File]::ReadAllText('$installer'))) -Name test-pc -Octet 101; 'WINDOW-STILL-OPEN'"
         $output = (& $shell -NoProfile -Command $pasted 2>&1 | Out-String)

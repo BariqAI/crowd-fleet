@@ -163,7 +163,12 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
     try {
         $out = Join-Path $dir 'out'
         $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; Wait = $true; PassThru = $true}
-        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        # Windows command-line rule: an argument that is empty, or has spaces or quotes, is wrapped in quotes, and a
+        # quote inside it is escaped as \" (with any backslashes before it doubled). Wrapping without escaping passed
+        # `"[" + x + "]"` on as `[ + x + ]`, and an empty argument vanished.
+        $quoted = @($Arguments | ForEach-Object {
+            if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"') + '"' } else { $_ }
+        }) -join ' '
         if ($quoted) { $options.ArgumentList = $quoted }
         if ($Text) {
             $options.RedirectStandardInput = Join-Path $dir 'in'
