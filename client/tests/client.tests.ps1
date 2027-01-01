@@ -399,7 +399,11 @@ $null = Send-Report 'ready'
         $ReportUrl = ''
         $off = Send-Report 'finished'
         # The two child processes above have their own transport stub; this process's counter still stands at 2.
-        Assert-Check (($off -is [bool]) -and $off -and $script:sent.Count -eq 2) 'with reports switched off nothing is sent and nothing is reported missing'
+        Assert-Check (($off -is [bool]) -and $off -and $script:sent.Count -eq 2) 'with reports switched off (an empty string) nothing is sent and nothing is reported missing'
+        # 'off' is the same switch, as a word: a child powershell -File drops an empty-string argument, so CI passes the word.
+        $ReportUrl = 'off'
+        $offWord = Send-Report 'finished'
+        Assert-Check (($offWord -is [bool]) -and $offWord -and $script:sent.Count -eq 2) 'with reports switched off (the word off) nothing is sent and nothing is reported missing'
     } finally {
         $script:logging = $false; $script:ReportN = $productionReportN
         Remove-Item function:Invoke-RestMethod, function:Get-Service, function:Get-NetIPAddress, function:Get-CimInstance, function:Get-ConsoleUser -ErrorAction SilentlyContinue

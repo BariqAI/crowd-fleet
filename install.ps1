@@ -340,7 +340,7 @@ function Send-Report([string]$Stage) {
     # It must return exactly that: a log line on the success stream made the result @('Report sent…', $true), and
     # -not on that array is false even for a refusal. So for the length of this function the log writes to the
     # visitor's screen (the host) and the log file instead of the pipeline: the line is still shown, the result is bare.
-    if (-not $ReportUrl) { return $true }
+    if (-not $ReportUrl -or $ReportUrl -eq 'off') { return $true }   # '' or 'off': reporting switched off
     $script:logToHost = $true
     try {
         if ($ReportUrl -notmatch '\Ahttps://') { throw 'reports need HTTPS.' }

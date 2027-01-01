@@ -128,7 +128,10 @@ jobs:
         run: |
           $before = @(Select-String 'cf-device adopt ci-runner' C:\ProgramData\CrowdFleet\install.log).Count
           (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE -ReportUrl $env:REPORT
+          # A child process drops an empty-string argument (measured on a runner: -ReportUrl "" fails with
+          # "Missing an argument"), so the installer also accepts the word off.
+          $reportArgs = if ($env:REPORT) { @("-ReportUrl", $env:REPORT) } else { @("-ReportUrl", "off") }
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE @reportArgs
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
           $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
