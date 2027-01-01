@@ -29,7 +29,7 @@ try {
     $argBody = 'foreach ($a in $args) { Write-Output ("[" + $a + "]") }'
     [IO.File]::WriteAllText($argChild, $argBody, $utf8)
     $out = ''
-    try { $out = ((Invoke-Program $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $argChild, 'a', 'b c', 'd')) -split "`n") -join '' } catch { $out = "THREW $($_.Exception.Message)" }
+    try { $out = ((Invoke-Program $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $argChild, 'a', 'b c', 'd')) -split "`r?`n") -join '' } catch { $out = "THREW $($_.Exception.Message)" }
     Check ($out -ceq '[a][b c][d]') "arguments stay separate, and one with a space stays one (got: $out)"
     # The stdin bytes, exactly: a child that prints its stdin as hex.
     $child = Join-Path $temp 'hex.ps1'
