@@ -17,6 +17,19 @@ $root = Join-Path $env:ProgramData 'CrowdFleet'
 $sshDir = Join-Path $env:ProgramData 'ssh'
 $script:failed = @()
 function Check([bool]$ok, [string]$name) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:failed += $name } }
+function Get-IdentityFingerprint {
+    # What a rerun must keep: the PC's name and tunnel address, its WireGuard keys, the device record, and the remote
+    # password. Only public values appear in the log; the private key and the password enter it as hashes.
+    $device = Get-Content (Join-Path $root 'device.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue
+    $conf = Get-Content (Join-Path $env:ProgramData 'WireGuard\crowd.conf') -Raw -ErrorAction SilentlyContinue
+    $sha = [Security.Cryptography.SHA256]::Create()
+    function Hash([string]$Text) { if (-not $Text) { return '' }; return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '').Substring(0, 16) }
+    [pscustomobject]@{
+        name = "$($device.name)"; tunnelIp = "$($device.tunnel_ip)"; publicKey = "$($device.wg_public_key)"
+        privateKeyHash = Hash "$($device.wg_private_key)"; confKeyHash = Hash ([regex]::Match("$conf", '(?m)^\s*PrivateKey\s*=\s*(\S+)').Groups[1].Value)
+        passwordHash = Hash ((Get-Content (Join-Path $root 'remote-password.txt') -Raw -ErrorAction SilentlyContinue).Trim())
+    }
+}
 function Get-LastRun {
     $log = [string](Get-Content (Join-Path $root 'install.log') -Raw -ErrorAction SilentlyContinue)
     if (-not $log) { return '' }
@@ -49,6 +62,8 @@ if ($Phase -eq 'break') {
         }
         'half-install' {
             # A previous attempt that died partway: sshd stopped, tunnel service gone, agent task missing.
+            # The identity it left behind is recorded first: the rerun must keep all of it.
+            Get-IdentityFingerprint | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:TEMP 'chaos-identity.json')
             if (Get-Service sshd -ErrorAction SilentlyContinue) { Stop-Service sshd -Force -ErrorAction SilentlyContinue }
             $svc = 'WireGuardTunnel$crowd'
             if (Get-Service $svc -ErrorAction SilentlyContinue) { & "$env:WINDIR\System32\sc.exe" delete $svc | Out-Null }
@@ -102,6 +117,18 @@ if ($Phase -eq 'break') {
 
 # verify
 $lastRun = Get-LastRun
+$identityFile = Join-Path $env:TEMP 'chaos-identity.json'
+if (Test-Path $identityFile) {
+    # The rerun must keep the PC's identity exactly: a new key or address would orphan it on the hub, a new password
+    # would strand the operator.
+    $before = Get-Content $identityFile -Raw | ConvertFrom-Json
+    $after = Get-IdentityFingerprint
+    foreach ($field in 'name', 'tunnelIp', 'publicKey', 'privateKeyHash', 'confKeyHash', 'passwordHash') {
+        Check ($before.$field -and $after.$field -and $before.$field -ceq $after.$field) "a rerun kept the $field from before"
+    }
+    Check ($after.privateKeyHash -ceq $after.confKeyHash) 'the device record and the tunnel hold the same key'
+    Remove-Item $identityFile -Force -ErrorAction SilentlyContinue
+}
 $svc = 'WireGuardTunnel$crowd'
 Check ((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running' -and (Get-Service sshd).StartType -eq 'Automatic') 'sshd running and automatic'
 # Validate the sshd the SERVICE actually runs, never whichever copy happens to exist.
