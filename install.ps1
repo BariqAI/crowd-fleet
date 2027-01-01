@@ -84,6 +84,37 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     if ($null -eq $code -or $code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $code)." }
     return $output
 }
+function Stop-CrowdProcessTree($Process) {
+    # Stops ONE process, the one this installer started, and the children it spawned (found by parent id, never by name).
+    # Looking up the children is best effort: if the system query is unavailable, the process itself is still stopped.
+    if (-not $Process -or $Process.HasExited) { return }
+    $children = @()
+    try { $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id)" -ErrorAction Stop | ForEach-Object { $_.ProcessId }) } catch { }
+    foreach ($childId in $children) { $c = Get-Process -Id $childId -ErrorAction SilentlyContinue; if ($c) { Stop-CrowdProcessTree $c } }
+    try { $Process.Kill() } catch { }
+    try { [void]$Process.WaitForExit(10000) } catch { }
+}
+function Wait-CrowdProcess($Process, [int]$Seconds, [string]$What) {
+    # Nothing in this installer may wait forever. Returns $true when the process ended; on a timeout it stops that
+    # process tree and throws, so the caller's own failure handling (a fallback, a failed step, NOT FINISHED) runs.
+    # Windows PowerShell 5.1: cache the handle first, or ExitCode can be lost when a process ends very quickly.
+    try { $null = $Process.Handle } catch { }
+    if (-not $Process.WaitForExit($Seconds * 1000)) {
+        Stop-CrowdProcessTree $Process
+        throw "$What did not finish within $Seconds seconds and was stopped."
+    }
+    return $true
+}
+function Start-CrowdProcess([string]$Exe, [string]$Arguments, [int]$Seconds, [string]$What, [hashtable]$Extra) {
+    # Start-Process without -Wait, then a bounded wait. -Wait blocks until the process AND everything it spawned exits,
+    # which for a vendor installer that leaves a tray program behind can be forever.
+    $options = @{FilePath = $Exe; PassThru = $true}
+    if ($Arguments) { $options.ArgumentList = $Arguments }
+    if ($Extra) { foreach ($key in $Extra.Keys) { $options[$key] = $Extra[$key] } }
+    $process = Start-Process @options
+    Wait-CrowdProcess $process $Seconds $What | Out-Null
+    return $process
+}
 function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
     # GUI programs (wireguard, rustdesk, AnyDesk) leave $LASTEXITCODE unset under &, and Windows PowerShell
     # stdin pipes add a BOM or CR; Start-Process with files waits, keeps the exit code and passes exact bytes.
@@ -91,7 +122,7 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
         $out = Join-Path $dir 'out'
-        $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; Wait = $true; PassThru = $true}
+        $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; PassThru = $true}
         $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
         if ($quoted) { $options.ArgumentList = $quoted }
         if ($Text) {
@@ -99,6 +130,7 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
             [IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
         }
         $process = Start-Process @options
+        Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))" | Out-Null
         if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
         if (-not (Test-Path $out)) { return '' }
         return ([IO.File]::ReadAllText($out)).Trim()
@@ -291,7 +323,12 @@ function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
     if ($Source -ne 'msi') {
         try {
             $capability = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
-            if ($capability.State -ne 'Installed') { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+            if ($capability.State -ne 'Installed') {
+                # A stall in Windows Update must not hang the install: DISM runs as a bounded child, and the MSI takes over.
+                $dism = Start-Process "$env:WINDIR\System32\dism.exe" -ArgumentList '/online /add-capability /capabilityname:OpenSSH.Server~~~~0.0.1.0 /norestart /quiet' -PassThru
+                Wait-CrowdProcess $dism 480 'Windows Update (adding the OpenSSH Server capability)' | Out-Null
+                if ($dism.ExitCode -ne 0) { throw "DISM exited with $($dism.ExitCode)." }
+            }
             if (Test-Path (Join-Path $system 'sshd.exe')) { Write-InstallLog 'OpenSSH Server: using the Windows capability.'; return $system }
             throw 'OpenSSH.Server capability reports installed but sshd.exe is missing.'
         } catch { Write-InstallLog "OpenSSH Server: Windows capability unavailable ($($_.Exception.Message)); using the signed MSI." }
@@ -394,7 +431,8 @@ function Invoke-MsiExec([string[]]$MsiArgs, [switch]$Retry) {
     try {
         try { $owned = $mutex.WaitOne((New-TimeSpan -Minutes 10)) } catch [Threading.AbandonedMutexException] { $owned = $true }
         for ($attempt = 1; ; $attempt++) {
-            $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList $MsiArgs -Wait -PassThru
+            $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList $MsiArgs -PassThru
+            Wait-CrowdProcess $process 900 'Windows Installer' | Out-Null
             # 1618 = another installation is in progress; 0 and 3010 (reboot required) are success.
             if (-not $Retry -or $process.ExitCode -ne 1618 -or $attempt -ge 6) { return $process.ExitCode }
             Start-Sleep -Seconds (10 * $attempt)
@@ -490,11 +528,15 @@ function Enable-Virtualization {
     foreach ($feature in @('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform')) {
         $state = Get-WindowsOptionalFeature -Online -FeatureName $feature
         if ($state -and $state.State -ne 'Enabled') {
-            if ((Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart -WarningAction SilentlyContinue).RestartNeeded) { $restart = $true }
+            # DISM as a bounded child: a stalled Windows Update must not hold the window open forever.
+            $dism = Start-Process "$env:WINDIR\System32\dism.exe" -ArgumentList "/online /enable-feature /featurename:$feature /all /norestart /quiet" -PassThru
+            Wait-CrowdProcess $dism 900 "Windows Update (enabling $feature)" | Out-Null
+            if ($dism.ExitCode -ne 0) { Write-InstallLog "WARNING enabling $feature failed (DISM exit $($dism.ExitCode))." }
+            elseif (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $restart = $true }
         }
     }
-    try { Invoke-Native wsl.exe @('--update', '--web-download') | Out-Null } catch { }
-    try { Invoke-Native wsl.exe @('--set-default-version', '2') | Out-Null } catch { }
+    try { Wait-CrowdProcess (Start-Process 'wsl.exe' -ArgumentList '--update --web-download' -PassThru) 600 'wsl --update' | Out-Null } catch { Write-InstallLog "WARNING wsl --update: $($_.Exception.Message)" }
+    try { Wait-CrowdProcess (Start-Process 'wsl.exe' -ArgumentList '--set-default-version 2' -PassThru) 120 'wsl --set-default-version' | Out-Null } catch { Write-InstallLog "WARNING wsl --set-default-version: $($_.Exception.Message)" }
     $firmware = (Get-CimInstance Win32_ComputerSystem).HypervisorPresent -or @(Get-CimInstance Win32_Processor | Where-Object { $_.VirtualizationFirmwareEnabled }).Count
     $state = 'WSL2 and Virtual Machine Platform enabled'
     if ($restart) { $state += '; REBOOT NEEDED to finish (no reboot performed)' }
@@ -511,7 +553,8 @@ function Install-Docker {
         try {
             Get-DownloadFile "https://desktop.docker.com/win/main/$architecture/Docker%20Desktop%20Installer.exe" $setup
             Assert-Publisher $setup 'O=Docker Inc'
-            $process = Start-Process $setup -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2', '--always-run-service') -Wait -PassThru
+            $process = Start-Process $setup -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2', '--always-run-service') -PassThru
+            Wait-CrowdProcess $process 2400 'The Docker Desktop installer' | Out-Null
             if ($process.ExitCode -notin @(0, 3010)) { throw "Docker Desktop installer failed (exit $($process.ExitCode))." }
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force } }
         if (-not (Test-Path $dockerExe)) { throw 'Docker executable missing after install.' }
@@ -561,10 +604,13 @@ function Install-AnyDesk([string]$Password) {
         try {
             Get-DownloadFile 'https://download.anydesk.com/AnyDesk.exe' $setup
             Assert-Publisher $setup 'O=(AnyDesk|philandro) Software GmbH'
-            $process = Start-Process $setup -ArgumentList @('--install', ('"' + $directory + '"'), '--start-with-win', '--silent', '--create-desktop-icon', '--update-auto') -Wait -PassThru
+            $process = Start-Process $setup -ArgumentList @('--install', ('"' + $directory + '"'), '--start-with-win', '--silent', '--create-desktop-icon', '--update-auto') -PassThru
+            Wait-CrowdProcess $process 600 'The AnyDesk installer' | Out-Null
             if ($process.ExitCode -ne 0) { throw "AnyDesk installer failed (exit $($process.ExitCode))." }
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
-        if (-not (Test-Path $exe)) { throw 'AnyDesk installer did not create the expected executable.' }
+        # The installer process ends before its files are all in place (waiting for all of them is what -Wait did,
+        # and it never returned when the tray program stayed running), so look for the program for a bounded time.
+        if (-not (Wait-Until { Test-Path $exe } 120)) { throw 'AnyDesk installer did not create the expected executable.' }
     }
     # The service writes the unattended password into system.conf. Start it and give it a moment before the first call.
     if (Get-Service AnyDesk -ErrorAction SilentlyContinue) {
@@ -702,7 +748,10 @@ try {
         $wireguard = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
         if (-not (Test-Path $wireguard)) {
             try {
-                Invoke-Native winget.exe @('install', '--id', 'WireGuard.WireGuard', '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') | Out-Null
+                $wingetArgs = 'install --id WireGuard.WireGuard -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity'
+                $wingetProcess = Start-Process 'winget.exe' -ArgumentList $wingetArgs -PassThru
+                Wait-CrowdProcess $wingetProcess 600 'winget' | Out-Null
+                if ($wingetProcess.ExitCode -ne 0) { throw "winget exited with $($wingetProcess.ExitCode)." }
             } catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }
             if (-not (Test-Path $wireguard)) {
                 $msi = Join-Path $root 'wireguard.msi'

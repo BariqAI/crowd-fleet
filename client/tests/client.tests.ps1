@@ -486,6 +486,53 @@ try {
     $afterStart = $afterStart.Substring(0, $laneEnd)
     Assert-Check ($afterStart.Contains("if (`$tunnelState.Status -ne 'Running') { throw")) 'the tunnel lane fails when the service is not running a moment after it starts'
     Assert-Check ($afterStart -match 'Start-Sleep -Seconds [1-9]') 'the tunnel lane waits before that check, like the sshd check'
+    # Nothing in the installer may wait forever. Every process it starts is waited on with a deadline; on a timeout
+    # exactly that process tree is stopped and the caller's own failure handling runs.
+    $installerText = Get-Content $installer -Raw
+    Assert-Check (-not [regex]::IsMatch($installerText, '(?m)^\s*[^#\n]*Start-Process[^\n]*\s-Wait\b')) 'no process is started with an unbounded -Wait'
+    foreach ($banned in 'Add-WindowsCapability -Online', 'Enable-WindowsOptionalFeature -Online', 'Invoke-Native winget.exe', 'Invoke-Native wsl.exe') {
+        Assert-Check (-not $installerText.Contains($banned)) "no unbounded system call: $banned"
+    }
+    # Every Start-Process that is not fire-and-forget is followed by the bounded wait (through the helper or Invoke-Program).
+    $startLines = @(($installerText -split "`n") | Where-Object { $_ -match '^\s*[^#]*\SStart-Process\b' -and $_ -notmatch 'function Start-CrowdProcess' })
+    $unwaited = @($startLines | Where-Object { $_ -notmatch 'Wait-CrowdProcess|Start-Process @options|-Verb RunAs|--silent-install|function ' })
+    Assert-Check ($unwaited.Count -eq 0) "every process start is followed by a bounded wait ($($unwaited -join ' || '))"
+    # The behaviour, with real processes: a short one passes, a long one is stopped with its child, and a bystander survives.
+    $sleepCmd = if ($IsWindows) { 'Start-Sleep' } else { 'sleep' }
+    $quick = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "exit 0"' -PassThru
+    Assert-Check (Wait-CrowdProcess $quick 30 'quick test process') 'a process that ends in time is waited for and passes'
+    $bystander = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 60"' -PassThru
+    $slow = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 60"' -PassThru
+    $watch = [Diagnostics.Stopwatch]::StartNew(); $threw = ''
+    try { Wait-CrowdProcess $slow 2 'slow test process' | Out-Null } catch { $threw = $_.Exception.Message }
+    $took = $watch.Elapsed.TotalSeconds
+    Start-Sleep -Seconds 1
+    Assert-Check ($threw -match 'did not finish within 2 seconds and was stopped') "a process that outlives its deadline is stopped and reported ($threw)"
+    Assert-Check ($took -lt 15 -and $slow.HasExited) "the stalled process is gone shortly after the deadline ($([int]$took)s, exited=$($slow.HasExited))"
+    Assert-Check (-not $bystander.HasExited) 'a process that was not started by that call is left alone'
+    Stop-CrowdProcessTree $bystander
+    Assert-Check ($bystander.HasExited) 'Stop-CrowdProcessTree stops the one process it is given'
+    # A child is stopped with its parent. The parent script starts a child, writes its pid, then both sleep.
+    if ($IsWindows) {
+        $shellPath = (Get-Process -Id $PID).Path
+        $pidFile = Join-Path $temp 'child.pid'
+        $template = 'Start-Process -FilePath "{0}" -ArgumentList ''-NoProfile -Command "Start-Sleep -Seconds 60"'' -PassThru | ForEach-Object {{ [IO.File]::WriteAllText("{1}", [string]$_.Id) }}'
+        $childLine = $template -f $shellPath, $pidFile
+        $parentScript = Join-Path $temp 'parent.ps1'
+        Write-Utf8 $parentScript ($childLine + "`r`nStart-Sleep -Seconds 60`r`n")
+        $parent = Start-Process -FilePath $shellPath -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $parentScript) -PassThru
+        $childId = 0
+        [void](Wait-Until { if (Test-Path $pidFile) { $childId = [int]((Get-Content $pidFile -Raw).Trim()); $true } else { $false } } 20)
+        $childAliveBefore = [bool](Get-Process -Id $childId -ErrorAction SilentlyContinue)
+        $threw = ''
+        try { Wait-CrowdProcess $parent 2 'parent test process' | Out-Null } catch { $threw = $_.Exception.Message }
+        Start-Sleep -Seconds 1
+        $childAliveAfter = [bool](Get-Process -Id $childId -ErrorAction SilentlyContinue)
+        Assert-Check ($childAliveBefore -and $threw -and $parent.HasExited -and -not $childAliveAfter) "the child a stalled process spawned is stopped with it (child alive before=$childAliveBefore after=$childAliveAfter)"
+    }
+    Assert-Check ($installerText.Contains("Wait-CrowdProcess `$process 120") -and $installerText.Contains("Wait-CrowdProcess `$dism 480") -and $installerText.Contains("Wait-CrowdProcess `$process 600")) 'the short calls, the capability install and the installers each have a deadline'
+    Assert-Check ($installerText.Contains("} catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }")) 'a failed or stopped winget still falls back to the signed MSI'
+    Assert-Check ([regex]::IsMatch($installerText, "(?s)Wait-CrowdProcess \`$dism 480.*?using the signed MSI")) 'a failed or stopped capability install still falls back to the signed MSI'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"
