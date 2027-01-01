@@ -1,0 +1,20 @@
+name: diag-late-boot
+on:
+  push:
+    branches: [diag/lateboot]
+jobs:
+  late-boot:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Masked remote password (public logs)
+        shell: powershell
+        run: |
+          $pw = [guid]::NewGuid().ToString('N')
+          Write-Output "::add-mask::$pw"
+          New-Item C:\ProgramData\CrowdFleet -ItemType Directory -Force | Out-Null
+          [IO.File]::WriteAllText('C:\ProgramData\CrowdFleet\remote-password.txt', $pw)
+      - name: Boot before the network, rescued only by the scheduled task
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/zz-lateboot.ps1 -Base "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}"
