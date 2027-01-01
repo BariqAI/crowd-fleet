@@ -130,34 +130,51 @@ function Wait-CrowdProcessTree($Process, [int]$Seconds, [string]$What) {
     }
 }
 function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
-    # Runs a program, feeds it one line of text when asked, and returns what it printed. Its exit code is the point
-    # of this function (AnyDesk's 9011, RustDesk's reply), so it must be exact:
-    #  - not with "&": that adds a BOM or CR to stdin on Windows PowerShell 5.1 and leaves $LASTEXITCODE unset for
-    #    GUI programs;
-    #  - not with Start-Process -Wait: it waits for everything the program spawned too, which is forever for a program
-    #    that leaves a tray process behind;
-    #  - not with Start-Process -PassThru + WaitForExit: on 5.1 the exit code of a process that ends before the next
-    #    statement runs comes back empty about once in 30 fast exits (measured), and -ne 0 on empty is a false failure.
-    # So the process is started through .NET, which holds its handle from creation; the exit code cannot be lost.
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = $Exe
-    $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
-    if ($quoted) { $psi.Arguments = $quoted }
-    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-    $psi.RedirectStandardInput = [bool]$Text
-    $process = New-Object Diagnostics.Process
-    $process.StartInfo = $psi
+    # Runs a program, feeds it one line of text when asked, and returns what it printed. Three ways were measured on
+    # Windows PowerShell 5.1, and only this one gets the exit code AND the input bytes right:
+    #  - "&": adds a BOM or CR to stdin, and leaves $LASTEXITCODE unset for GUI programs.
+    #  - a .NET pipe: every stdin pipe starts with a UTF-8 BOM (efbbbf), which wg pubkey rejects.
+    #  - Start-Process -PassThru + WaitForExit(ms): a program that ends before the next statement runs comes back
+    #    with an empty exit code about once in 30 fast exits, and -ne 0 on empty is a false failure.
+    # Start-Process with input and output FILES passes exact bytes and, with -Wait, a reliable exit code. -Wait's
+    # weakness is that it never returns for a program that leaves a child running, so it runs in a background runspace
+    # with a deadline: on a timeout the program and its children are stopped and the step fails instead of hanging.
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('CrowdFleet-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    $shell = $null
     try {
-        [void]$process.Start()
-        # Drain both streams for the whole run, so a program that talks a lot can never block on a full pipe.
-        $outTask = $process.StandardOutput.ReadToEndAsync(); $errTask = $process.StandardError.ReadToEndAsync()
-        if ($Text) { $process.StandardInput.Write($Text + "`n"); $process.StandardInput.Close() }
-        Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))"
-        $outText = $outTask.Result; $null = $errTask.Result
-        if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
-        return $outText.Trim()
-    } finally { $process.Dispose() }
+        $out = Join-Path $dir 'out'
+        $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; Wait = $true; PassThru = $true}
+        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
+        if ($quoted) { $options.ArgumentList = $quoted }
+        if ($Text) {
+            $options.RedirectStandardInput = Join-Path $dir 'in'
+            [IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
+        }
+        $started = [hashtable]::Synchronized(@{})
+        $shell = [powershell]::Create()
+        [void]$shell.AddScript('$p = Start-Process @options; $started.Id = $p.Id; $started.Code = $p.ExitCode')
+        $shell.Runspace.SessionStateProxy.SetVariable('options', $options)
+        $shell.Runspace.SessionStateProxy.SetVariable('started', $started)
+        $async = $shell.BeginInvoke()
+        if (-not $async.AsyncWaitHandle.WaitOne(120000)) {
+            # The deadline passed. Stop what this call started: the program, and the children it spawned.
+            if ($started.ContainsKey('Id')) { $live = Get-Process -Id $started.Id -ErrorAction SilentlyContinue; if ($live) { Stop-CrowdProcessTree $live } }
+            $shell.Stop()
+            throw "External command $([IO.Path]::GetFileName($Exe)) did not finish within 120 seconds and was stopped."
+        }
+        $shell.EndInvoke($async)
+        $errors = @($shell.Streams.Error | ForEach-Object { $_.ToString() })
+        $shell.Dispose(); $shell = $null
+        if ($errors.Count) { throw "External command $([IO.Path]::GetFileName($Exe)) could not run: $($errors -join ' ')" }
+        if (-not $started.ContainsKey('Code') -or $null -eq $started.Code) { throw "External command $([IO.Path]::GetFileName($Exe)) ended but its exit code could not be read." }
+        if ($started.Code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($started.Code))." }
+        if (-not (Test-Path $out)) { return '' }
+        return ([IO.File]::ReadAllText($out)).Trim()
+    } finally {
+        if ($shell) { try { $shell.Stop() } catch { }; $shell.Dispose() }
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 function Protect-FleetPath([string]$Path, [switch]$UsersRead) {
     $acl = Get-Acl -LiteralPath $Path

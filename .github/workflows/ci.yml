@@ -98,6 +98,9 @@ jobs:
           Check ($agentLog -match 'OK 6 remote desktop services' -and $agentLog -match 'OK 7 status') 'agent run: remote services and status steps OK'
           Check (Test-Path C:\ProgramData\CrowdFleet\status.json) 'agent wrote status.json'
           if ($failed.Count) { throw "Failed: $($failed -join ', ')" }
+      - name: The program runner on Windows PowerShell 5.1 (exit codes, exact stdin bytes, a hung program is stopped)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/runner-51.ps1
       - name: Rerun from a file (idempotent, exit code 0)
         shell: powershell
         run: |

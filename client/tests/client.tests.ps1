@@ -533,7 +533,7 @@ try {
         $childAliveAfter = [bool](Get-Process -Id $childId -ErrorAction SilentlyContinue)
         Assert-Check ($childAliveBefore -and $threw -and $parent.HasExited -and -not $childAliveAfter) "the child a stalled process spawned is stopped with it (child alive before=$childAliveBefore after=$childAliveAfter)"
     }
-    Assert-Check ($installerText.Contains("Wait-CrowdProcess `$process 120") -and $installerText.Contains("Wait-CrowdProcess `$dism 480") -and $installerText.Contains("Wait-CrowdProcess `$process 600")) 'the short calls, the capability install and the installers each have a deadline'
+    Assert-Check ($installerText.Contains("Wait-CrowdProcess `$dism 480") -and $installerText.Contains("Wait-CrowdProcess `$process 600") -and $installerText.Contains("Wait-CrowdProcess `$process 2400") -and $installerText.Contains("Wait-CrowdProcessTree `$process 900")) 'the capability install, winget, the installers and Windows Installer each have a deadline'
     Assert-Check ($installerText.Contains("} catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }")) 'a failed or stopped winget still falls back to the signed MSI'
     # Windows PowerShell 5.1 loses a process's exit code unless its handle is read as the next statement after the
     # start, in the launching function (measured on a runner: in a helper, or after the process has exited, the code
@@ -560,16 +560,23 @@ try {
         $helperBody = [regex]::Match($installerText, '(?s)function ' + $helper + '\(.*?\n\}\n').Value
         Assert-Check (-not [regex]::IsMatch($helperBody, '(?m)^\s*return \$true\s*$') -and $helperBody) "$helper returns no value that a caller could leak"
     }
-    # The rule for the program runner, from what was measured: a process started by Start-Process -PassThru can end
-    # before the next statement runs, and on 5.1 its exit code then comes back empty about once in 30 fast exits. Only
-    # a handle held from creation (.NET Process.Start) cannot lose it. AnyDesk's 9011 and RustDesk's reply both depend on it.
-    Assert-Check ($ipBody.Contains('New-Object Diagnostics.ProcessStartInfo') -and $ipBody.Contains('$process.StartInfo = $psi') -and $ipBody.Contains('[void]$process.Start()')) 'the program runner starts through .NET, so the exit code is held from creation'
+    # The rule for the program runner, from what was measured on Windows PowerShell 5.1:
+    #  - "&" adds a BOM or CR to stdin and leaves $LASTEXITCODE unset for GUI programs;
+    #  - a .NET stdin pipe always begins with a UTF-8 BOM (efbbbf), which wg pubkey rejects;
+    #  - Start-Process -PassThru + WaitForExit(ms) loses the exit code of a program that ends before the next
+    #    statement runs, about once in 30 fast exits.
+    # Only Start-Process with input and output FILES and -Wait gets the bytes and the code right. -Wait can run
+    # forever for a program that leaves a child behind, so it runs in a background runspace with a deadline.
     $ipCode = ($ipBody -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
-    Assert-Check (-not [regex]::IsMatch($ipCode, 'Start-Process')) 'the program runner never uses Start-Process'
-    Assert-Check ($ipBody.Contains('RedirectStandardInput = [bool]$Text')) 'the runner gives the program a stdin pipe only when text is passed'
-    Assert-Check ($ipBody.Contains('ReadToEndAsync()')) 'the runner drains stdout and stderr for the whole run (a full pipe would block the program)'
-    Assert-Check (-not [regex]::IsMatch($installerText, '(?m)^\s*[^#\n]*throw "[^"\r\n]*\(exit \$\(') -or $installerText.Contains('if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }')) 'no failure message can show an empty exit code without a guard in front of it'
-    # The behaviour, on Windows PowerShell 5.1: the real function must tell exit 1, exit 0 and exit 3010 apart.
+    Assert-Check ($ipCode.Contains('Wait = $true; PassThru = $true') -and $ipCode.Contains('RedirectStandardOutput = $out') -and $ipCode.Contains('RedirectStandardInput = Join-Path')) 'the program runner uses Start-Process with input and output files and -Wait (exact bytes, exact exit code)'
+    Assert-Check ($ipCode.Contains('[IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))')) 'the text passed to the program is written as ASCII with a line feed and nothing else'
+    Assert-Check (-not [regex]::IsMatch($ipCode, '\.StandardInput\b|Diagnostics\.ProcessStartInfo|OpenStandardInput|WriteLine\(')) 'the program runner never feeds a program through a .NET stdin pipe (it starts with a BOM)'
+    Assert-Check (-not [regex]::IsMatch($ipCode, '(?m)^\s*[^#\n]*\$process = Start-Process')) 'Start-Process -Wait is not called directly in the installer''s own thread (it could never return)'
+    Assert-Check ($ipCode.Contains('[void]$shell.AddScript(') -and $ipCode.Contains('$async.AsyncWaitHandle.WaitOne(120000)') -and $ipCode.Contains('if ($shell) { try { $shell.Stop() } catch { }; $shell.Dispose() }')) 'the program runs in a background runspace with a 120-second deadline, which is stopped in every case'
+    Assert-Check ($ipCode.Contains('$started.ContainsKey(''Id'')') -and $ipCode.Contains('Stop-CrowdProcessTree $live') -and $ipCode.Contains('did not finish within 120 seconds and was stopped')) 'on a timeout the program that was started is stopped and the step fails'
+    Assert-Check ($ipCode.Contains('-or $null -eq $started.Code) { throw') -and $ipCode.Contains('its exit code could not be read')) 'an exit code that cannot be read is reported as such, never as a silent pass or an empty "exit )"'
+    Assert-Check ($ipCode.Contains('$shell.Streams.Error') -and $ipCode.Contains('could not run:')) 'a program that cannot be started is reported with the system''s reason, not as an empty result'
+
     if ($IsWindows) {
         $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $seen = @{}
