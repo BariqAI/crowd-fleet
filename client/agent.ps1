@@ -207,12 +207,17 @@ Invoke-AgentStep '5 signed agent update' {
     if ([Convert]::ToBase64String($bytes) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($PSCommandPath))) { return }
     $temp = Join-Path $root 'agent.update.ps1'
     try {
+        # The replacement's permissions become the agent's permissions, so protect the empty file first and write
+        # the signed bytes into it afterwards: the agent is then never unprotected, not even between updates.
+        # (Rehearsed on Windows: without this the updated agent inherited its permissions from the folder.)
+        Write-Utf8 $temp ''
+        Protect-FleetPath $temp
         [IO.File]::WriteAllBytes($temp, $bytes)
         $errors = $null; $tokens = $null
         [void][Management.Automation.Language.Parser]::ParseFile($temp, [ref]$tokens, [ref]$errors)
         if ($errors.Count) { throw 'Signed agent has invalid PowerShell syntax; current agent retained.' }
         # Windows PowerShell 5.1 turns $null into an empty path here and the call throws ("The path is not of a legal form"),
-        # so no agent update could ever be applied. [NullString]::Value is a real null; the file keeps its protection.
+        # so no agent update could ever be applied. [NullString]::Value is a real null: no backup file, nothing left behind.
         [IO.File]::Replace($temp, $PSCommandPath, [NullString]::Value)
     } finally { if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Force } }
 }
