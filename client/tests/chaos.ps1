@@ -66,14 +66,22 @@ if ($Phase -eq 'break') {
         'offline-wu' {
             # Windows Update is unreachable and the OpenSSH capability is absent, so the installer must try to fetch it
             # from Windows Update, fail or time out there, and fall back to the signed MSI without hanging.
+            # The break is verified: a scenario that did not reach its broken state must fail here, not pass later
+            # by testing the ordinary path (the 2025 image ships the capability installed and its service registered).
             $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
             foreach ($name in 'download.windowsupdate.com', 'fe2cr.update.microsoft.com', 'ctldl.windowsupdate.com', 'tlu.dl.delivery.mp.microsoft.com') {
                 if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($name)) -Quiet)) { Add-Content -LiteralPath $hosts -Value "127.0.0.1 $name" }
             }
-            Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction SilentlyContinue | Where-Object State -eq 'Installed' | ForEach-Object {
-                Remove-WindowsCapability -Online -Name $_.Name -ErrorAction SilentlyContinue | Out-Null
+            foreach ($svc in 'sshd', 'ssh-agent') {
+                if (Get-Service $svc -ErrorAction SilentlyContinue) { Stop-Service $svc -Force -ErrorAction SilentlyContinue; sc.exe delete $svc | Out-Null }
             }
-            'black-holed Windows Update; OpenSSH capability removed'
+            foreach ($cap in @(Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Installed')) {
+                Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop | Out-Null
+            }
+            $left = @(Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Installed')
+            $sshdLeft = Test-Path "$env:WINDIR\System32\OpenSSH\sshd.exe"
+            if ($left.Count -or $sshdLeft) { throw "offline-wu: the machine is not in the broken state (capability installed: $($left.Count); sshd.exe present: $sshdLeft)" }
+            'black-holed Windows Update; OpenSSH capability and service removed (verified)'
         }
         'unblock-anydesk' {
             $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
