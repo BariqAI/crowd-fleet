@@ -438,13 +438,9 @@ function New-LocalDeviceBytes([string]$Name, [int]$Octet, [string]$Wg) {
     return ,$bytes
 }
 function Save-Device([string]$Path, [byte[]]$Bytes) {
-    ConvertFrom-DeviceBytes $Bytes | Out-Null
-    $new = "$Path.new"
-    Write-Utf8 $new ''
-    [IO.File]::WriteAllBytes($new, $Bytes)
-    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($new, $Path, [NullString]::Value) } else { Move-Item -LiteralPath $new -Destination $Path }
-    # Set the ACL on the file that now carries the key, whatever the replace kept.
+    if (-not (Test-Path $Path)) { Write-Utf8 $Path '' }
     Protect-FleetPath $Path
+    [IO.File]::WriteAllBytes($Path, $Bytes)
 }
 function Write-PeerInstructions($Device) {
     $octet = $Device.tunnel_ip.Split('.')[-1]

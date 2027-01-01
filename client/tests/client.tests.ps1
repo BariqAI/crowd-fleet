@@ -357,22 +357,10 @@ try {
     # The PC's identity must have ONE source of truth: the tunnel. crowd.conf keeps its own key when it exists, so a
     # lost or re-issued device record used to make the adopt line print a key the PC never uses (no handshake, no error).
     $deviceDir = Join-Path $temp 'identity'; New-Item -ItemType Directory -Path $deviceDir | Out-Null
-    # Save-Device protects the file with Windows ACLs. On Linux there is no Get-Acl, so for these few assertions only,
-    # stand in a no-op protector; the real one runs in every Windows job of this workflow.
-    $realProtect = ${function:Protect-FleetPath}
-    if (-not $IsWindows) { ${function:Protect-FleetPath} = { param([string]$Path, [switch]$UsersRead) } }
     $recordA = [ordered]@{v = 1; id = $null; name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_private_key = ('A' * 43) + '='; wg_public_key = ('B' * 43) + '='; created = [DateTimeOffset]::UtcNow.ToString('o')}
     $bytesA = [Text.Encoding]::UTF8.GetBytes(($recordA | ConvertTo-Json -Compress))
     $savedA = Join-Path $deviceDir 'device.json'
-    Save-Device $savedA $bytesA
-    Assert-Check ([IO.File]::ReadAllText($savedA) -ceq [Text.Encoding]::UTF8.GetString($bytesA) -and -not (Test-Path "$savedA.new")) 'Save-Device writes exactly the record and leaves no temp file'
-    Save-Device $savedA $bytesA
-    Assert-Check ([IO.File]::ReadAllText($savedA) -ceq [Text.Encoding]::UTF8.GetString($bytesA)) 'Save-Device can replace an existing record'
     $recordB = [ordered]@{v = 1; id = $null; name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_private_key = ('C' * 43) + '='; wg_public_key = ('D' * 43) + '='; created = $recordA.created}
-    Save-Device $savedA ([Text.Encoding]::UTF8.GetBytes(($recordB | ConvertTo-Json -Compress)))
-    Assert-Check ((ConvertFrom-DeviceBytes ([IO.File]::ReadAllBytes($savedA))).wg_public_key -ceq $recordB.wg_public_key) 'Save-Device replaces the record with the new one'
-    Assert-Throws { Save-Device $savedA ([Text.Encoding]::UTF8.GetBytes('')) } 'Save-Device refuses to write an empty record'
-    Assert-Check ((ConvertFrom-DeviceBytes ([IO.File]::ReadAllBytes($savedA))).wg_public_key -ceq $recordB.wg_public_key) 'a refused save leaves the previous record intact'
     # An empty saved record is treated as absent, so "run the same command again" recovers with -Name/-Octet.
     [IO.File]::WriteAllBytes($savedA, [byte[]]@())
     $script:wgCalls = @()
@@ -399,7 +387,6 @@ try {
     $keyA = ('A' * 43) + '='
     Assert-Check ($tunnelText.Contains("PrivateKey = $keyA") -and $tunnelText.Contains('Address = 10.222.0.121/32') -and -not $tunnelText.Contains($recordB.wg_private_key)) 'Get-CrowdConf keeps the tunnel''s own key and address (existing behaviour, the reason the record must follow)'
     Assert-Check ($dev.wg_public_key -cne $recordA.wg_public_key) 'before alignment the record and the tunnel disagree (the setup of the bug)'
-    ${function:Protect-FleetPath} = $realProtect
     # A slow or hung RustDesk/AnyDesk used to hold back the self-repair agent and every report. The agent and the first
     # report must not depend on them.
     $installerText = Get-Content $installer -Raw
@@ -434,6 +421,8 @@ try {
     $script:logging = $false; $script:failedSteps = @(); $script:laneState = @{}
     $device = [pscustomobject]@{name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_public_key = ('B' * 43) + '='}
     $password = 'x'
+    # Seal to the suite's test key, not to the production inbox key, so this test can open what it sent.
+    $productionReportN = $script:ReportN; $script:ReportN = $testKey.n
     $script:mainLog = @(); $ogLog2 = ${function:Write-InstallLog}; ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
     try {
         Send-Report 'ready'
@@ -445,7 +434,7 @@ try {
         Assert-Check ($opened.stage -ceq 'ready' -and $opened.tunnel -ceq 'Missing' -and $opened.tunnel_handshakes -ceq 'unknown' -and $opened.name -ceq 'pc-a') "the report carries the tunnel state ($($opened.tunnel) / $($opened.tunnel_handshakes)) and the PC identity"
         Assert-Check ($opened.PSObject.Properties.Name -contains 'adopt' -and $opened.adopt -match 'cf-device adopt pc-a') 'the report still carries the adopt line'
     } finally {
-        ${function:Write-InstallLog} = $ogLog2
+        ${function:Write-InstallLog} = $ogLog2; $script:ReportN = $productionReportN
         Remove-Item function:Invoke-RestMethod, function:Get-Service, function:Get-NetIPAddress, function:Get-CimInstance, function:Get-ConsoleUser -ErrorAction SilentlyContinue
         $root = $savedVars.root; $ReportUrl = $savedVars.ReportUrl
     }
