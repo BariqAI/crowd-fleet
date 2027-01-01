@@ -337,6 +337,47 @@ try {
         Remove-Item -LiteralPath $script:adDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     $env:ProgramData = [Environment]::GetFolderPath('CommonApplicationData')
+    # A refused report is a real outcome. The remote password and the adopt line exist only on the screen and in the
+    # report, so when the operator's inbox refuses the final one the visitor must be told to photograph the window,
+    # and the run must not report success. (Seen live: the inbox answered HTTP 500 and the installer logged only a
+    # WARNING, then exited 0.)
+    $script:sent = @(); $script:answer = $true
+    function Invoke-RestMethod([string]$Uri, [string]$Method, $Body, [string]$ContentType, [int]$TimeoutSec) {
+        $script:sent += $Uri
+        if (-not $script:answer) { throw 'The remote server returned an error: (500) Internal Server Error.' }
+    }
+    function Get-Service { param($Name, $ErrorAction) throw 'no such service' }
+    function Get-NetIPAddress { param($AddressFamily, $ErrorAction) }
+    function Get-CimInstance([string]$ClassName, [string]$Filter) { if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{Caption = 'Test OS'} }; return $null }
+    function Get-ConsoleUser { 'TEST\user' }
+    $savedVars = @{root = $root; ReportUrl = $ReportUrl}
+    $root = $temp; $ReportUrl = 'https://report.example.invalid'
+    $productionReportN = $script:ReportN; $script:ReportN = $testKey.n
+    $script:logging = $false; $script:failedSteps = @(); $script:laneState = @{}
+    $device = [pscustomobject]@{name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_public_key = ('B' * 43) + '='}
+    $password = 'x'
+    $script:mainLog = @(); $ogLog3 = ${function:Write-InstallLog}; ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
+    try {
+        $script:answer = $true
+        Assert-Check ((Send-Report 'finished') -eq $true -and $script:sent.Count -eq 1) 'an accepted report is reported as delivered'
+        $script:answer = $false
+        Assert-Check ((Send-Report 'finished') -eq $false -and $script:sent.Count -eq 2) 'a refused report is reported as NOT delivered'
+        Assert-Check (@($script:mainLog | Where-Object { $_ -match 'WARNING a report was not accepted' }).Count -eq 1) 'a refused report is logged with the reason'
+        Assert-Check (@($script:mainLog | Where-Object { $_ -match 'Report sent' }).Count -eq 1) 'only the accepted report is logged as sent'
+        $ReportUrl = ''
+        Assert-Check ((Send-Report 'finished') -eq $true -and $script:sent.Count -eq 2) 'with reports switched off nothing is sent and nothing is reported missing'
+    } finally {
+        ${function:Write-InstallLog} = $ogLog3; $script:ReportN = $productionReportN
+        Remove-Item function:Invoke-RestMethod, function:Get-Service, function:Get-NetIPAddress, function:Get-CimInstance, function:Get-ConsoleUser -ErrorAction SilentlyContinue
+        $root = $savedVars.root; $ReportUrl = $savedVars.ReportUrl
+    }
+    # ... and the installer acts on it: the final report's result decides the outcome and the exit code.
+    $finalReport = [regex]::Match($installerText, '(?m)^\s*\$reportDelivered = Send-Report ''finished''\s*$').Success
+    $exitRule = $installerText.Contains('-not $script:agentReady -or -not $reportDelivered) { $exitCode = 1 }')
+    Assert-Check ($finalReport -and $exitRule) 'the final report''s result is part of the outcome and of the exit code'
+    Assert-Check ($installerText.Contains('NOT DELIVERED: the operator did not receive this PC''s details. PHOTOGRAPH THIS WINDOW')) 'when the final report is refused the visitor is told to photograph the window'
+    $summaryAt = $installerText.IndexOf('Write-InstallLog "Hostname: $env:COMPUTERNAME'); $undeliveredAt = $installerText.IndexOf('NOT DELIVERED: the operator did not receive')
+    Assert-Check ($summaryAt -ge 0 -and $undeliveredAt -gt $summaryAt) 'the summary with the password and the adopt line is printed before the instruction to photograph it'
     # The idiom itself: Wait-Until returns $false at its deadline, and a caller must be able to see that.
     $script:idProbe = ''
     $found = Wait-Until { $script:idProbe = ''; $script:idProbe -match '\A[0-9]{6,}\z' } 1

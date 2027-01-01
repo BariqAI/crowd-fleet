@@ -336,12 +336,14 @@ function Protect-Report([byte[]]$Plain, [string]$N) {
     } | ConvertTo-Json -Compress
 }
 function Send-Report([string]$Stage) {
-    if (-not $ReportUrl) { return }
+    if (-not $ReportUrl) { return $true }
     try {
         if ($ReportUrl -notmatch '\Ahttps://') { throw 'reports need HTTPS.' }
         $log = ''
         if ($script:logging) { $log = [string](Get-Content (Join-Path $root 'install.log') -Raw); $log = $log.Substring([Math]::Max(0, $log.Length - 8000)) }
-        $sshd = Get-Service sshd -ErrorAction SilentlyContinue
+        # Best effort like the tunnel fields: on a PC where sshd does not exist (a failed install, when the report
+        # matters most) a terminating lookup error would take the report down with it under ErrorActionPreference Stop.
+        $sshd = try { Get-Service sshd -ErrorAction Stop } catch { $null }
         $report = [ordered]@{
             name = $device.name; stage = $Stage; failed = ($script:failedSteps -join ', '); hostname = $env:COMPUTERNAME; user = (Get-ConsoleUser); installed_by = "$env:USERDOMAIN\$env:USERNAME"
             windows = "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
@@ -356,7 +358,8 @@ function Send-Report([string]$Stage) {
         $body = Protect-Report ([Text.Encoding]::UTF8.GetBytes(($report | ConvertTo-Json -Compress))) $script:ReportN
         Invoke-RestMethod $ReportUrl -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 30 | Out-Null
         Write-InstallLog "Report sent, encrypted, to the support operator ($Stage)."
-    } catch { Write-InstallLog "WARNING report not sent, copy the lines above to the operator instead: $($_.Exception.Message)" }
+        return $true
+    } catch { Write-InstallLog "WARNING a report was not accepted by the operator's inbox ($Stage): $($_.Exception.Message)"; return $false }
 }
 function Get-AdminGroupName {
     # sshd matches the admin block by group NAME, which is localized (Administratoren, Administradores, ...).
@@ -974,8 +977,12 @@ try {
     if ($script:failedSteps.Count) {
         Write-InstallLog "NOT FINISHED: $($script:failedSteps -join ', '). Everything else is set up. Run the same command again to retry; it keeps this PC's identity."
     }
-    Send-Report 'finished'
-    if ($script:failedSteps.Count -or -not $script:agentReady) { $exitCode = 1 }
+    $reportDelivered = Send-Report 'finished'
+    if (-not $reportDelivered) {
+        # The remote password and the adopt line exist only on this screen and in that report.
+        Write-InstallLog "NOT DELIVERED: the operator did not receive this PC's details. PHOTOGRAPH THIS WINDOW, every line from Hostname down, and send it to them. Rerunning the same command tries to send the report again; it keeps this PC's identity."
+    }
+    if ($script:failedSteps.Count -or -not $script:agentReady -or -not $reportDelivered) { $exitCode = 1 }
 } catch {
     Write-InstallLog "ERROR Installation failed: $($_.Exception.Message)"
     if ($device) { Send-Report 'stopped early' }
