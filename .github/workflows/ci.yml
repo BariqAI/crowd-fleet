@@ -54,6 +54,9 @@ jobs:
     timeout-minutes: 45
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+      # Empty: CI never sends reports to the production inbox. Each job sent 2-3 reports on every install, which
+      # exhausted its daily write quota (1,000) and real installs got HTTP 500 for hours.
+      REPORT: ''
     steps:
       - name: Masked remote password (public logs)
         shell: powershell
@@ -72,7 +75,7 @@ jobs:
         shell: powershell
         run: |
           $PSVersionTable.PSVersion.ToString()
-          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -AllowSshFrom 192.168.77.7
+          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -AllowSshFrom 192.168.77.7
       - name: Check the installed machine
         shell: powershell
         run: |
@@ -90,7 +93,7 @@ jobs:
           Check ((sc.exe qfailure 'WireGuardTunnel$crowd' | Out-String) -match 'RESTART') 'tunnel restarts on failure'
           foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
           Check ((Get-NetFirewallRule -Name CrowdFleet-SSH-LAN | Get-NetFirewallAddressFilter).RemoteAddress -eq '192.168.77.7') 'LAN SSH only from the requested address'
-          Check ($log -match 'Report sent, encrypted' -and $log -notmatch 'WARNING report') 'encrypted report accepted'
+          Check ($log -notmatch 'WARNING report') 'no step logged a warning (reports are off in CI; the report itself is checked next)'
           Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
           $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContinue
           Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
@@ -114,12 +117,15 @@ jobs:
       - name: The program runner on Windows PowerShell 5.1 (exit codes, exact stdin bytes, a hung program is stopped)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/runner-51.ps1
+      - name: The encrypted report on Windows PowerShell 5.1 (built, sealed, sent to a local receiver, opened with the operator's reader)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/report-51.ps1
       - name: Rerun from a file (idempotent, exit code 0)
         shell: powershell
         run: |
           $before = @(Select-String 'cf-device adopt ci-runner' C:\ProgramData\CrowdFleet\install.log).Count
           (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE -ReportUrl $env:REPORT
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
           $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
@@ -155,6 +161,9 @@ jobs:
           - { os: windows-2025, scenario: offline-wu }
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+      # Empty: CI never sends reports to the production inbox. Each job sent 2-3 reports on every install, which
+      # exhausted its daily write quota (1,000) and real installs got HTTP 500 for hours.
+      REPORT: ''
     steps:
       - uses: actions/checkout@v4
       - name: Masked remote password (public logs)
@@ -171,7 +180,7 @@ jobs:
         run: |
           Set-ExecutionPolicy Bypass -Scope Process -Force
           [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
       - name: Break the machine
         shell: pwsh
         run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase break -Scenario ${{ matrix.scenario }}
@@ -184,7 +193,7 @@ jobs:
           # Splat a HASHTABLE: an array splats positionally and '-OpenSSHSource' would land in $Id.
           $extra = @{ OpenSSHSource = 'auto' }
           if ('${{ matrix.scenario }}' -eq 'openssh-msi') { $extra.OpenSSHSource = 'msi' }
-          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker @extra
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker @extra
       - name: Verify full control
         shell: pwsh
         run: |
@@ -201,7 +210,7 @@ jobs:
         run: |
           Set-ExecutionPolicy Bypass -Scope Process -Force
           [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
       - name: Verify clean after recovery
         if: matrix.recover
         shell: pwsh
