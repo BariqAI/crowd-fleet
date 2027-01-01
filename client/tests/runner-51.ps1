@@ -18,15 +18,22 @@ $out = ''
 try { $out = Invoke-Program $psExe @('-NoProfile', '-Command', 'Write-Output ("[" + [Console]::In.ReadLine() + "]")') 'two words' } catch { $out = "THREW $($_.Exception.Message)" }
 Check ($out -ceq '[two words]') "the text passed reaches the program as one line (got: $out)"
 $out = ''
-try { $out = ((Invoke-Program $psExe @('-NoProfile', '-Command', '$args | ForEach-Object { Write-Output ("[" + $_ + "]") }', 'a', 'b c', 'd')) -split "`n") -join '' } catch { $out = "THREW $($_.Exception.Message)" }
-Check ($out -ceq '[a][b c][d]') "arguments stay separate, and one with spaces stays one (got: $out)"
-# The stdin bytes, exactly: a child that prints its stdin as hex.
+# Two checks with a child script in a file, so only clean arguments go on the command line.
 $temp = Join-Path $env:TEMP ('runner-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
+$utf8 = New-Object Text.UTF8Encoding($false)
 try {
+    # Each argument printed on its own line, bracketed: the check proves that arguments stay separate and that
+    # one with a space in it stays one argument.
+    $argChild = Join-Path $temp 'args.ps1'
+    $argBody = 'foreach ($a in $args) { Write-Output ("[" + $a + "]") }'
+    [IO.File]::WriteAllText($argChild, $argBody, $utf8)
+    $out = ''
+    try { $out = ((Invoke-Program $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $argChild, 'a', 'b c', 'd')) -split "`n") -join '' } catch { $out = "THREW $($_.Exception.Message)" }
+    Check ($out -ceq '[a][b c][d]') "arguments stay separate, and one with a space stays one (got: $out)"
+    # The stdin bytes, exactly: a child that prints its stdin as hex.
     $child = Join-Path $temp 'hex.ps1'
     $hexChild = '$s = [Console]::OpenStandardInput(); $m = New-Object IO.MemoryStream; $s.CopyTo($m); $b = $m.ToArray(); Write-Output ((($b | ForEach-Object { $_.ToString("x2") }) -join ""))'
-    $utf8 = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($child, $hexChild, $utf8)
     $hex = ''
     try { $hex = Invoke-Program $psExe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $child) 'AB' } catch { $hex = "THREW $($_.Exception.Message)" }
