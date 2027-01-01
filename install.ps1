@@ -130,30 +130,34 @@ function Wait-CrowdProcessTree($Process, [int]$Seconds, [string]$What) {
     }
 }
 function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
-    # GUI programs (wireguard, rustdesk, AnyDesk) leave $LASTEXITCODE unset under &, and Windows PowerShell
-    # stdin pipes add a BOM or CR; Start-Process with files waits, keeps the exit code and passes exact bytes.
-    $dir = Join-Path ([IO.Path]::GetTempPath()) ('CrowdFleet-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $dir | Out-Null
+    # Runs a program, feeds it one line of text when asked, and returns what it printed. Its exit code is the point
+    # of this function (AnyDesk's 9011, RustDesk's reply), so it must be exact:
+    #  - not with "&": that adds a BOM or CR to stdin on Windows PowerShell 5.1 and leaves $LASTEXITCODE unset for
+    #    GUI programs;
+    #  - not with Start-Process -Wait: it waits for everything the program spawned too, which is forever for a program
+    #    that leaves a tray process behind;
+    #  - not with Start-Process -PassThru + WaitForExit: on 5.1 the exit code of a process that ends before the next
+    #    statement runs comes back empty about once in 30 fast exits (measured), and -ne 0 on empty is a false failure.
+    # So the process is started through .NET, which holds its handle from creation; the exit code cannot be lost.
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
+    if ($quoted) { $psi.Arguments = $quoted }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = [bool]$Text
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $psi
     try {
-        $out = Join-Path $dir 'out'
-        $options = @{FilePath = $Exe; RedirectStandardOutput = $out; NoNewWindow = $true; PassThru = $true}
-        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) -join ' '
-        if ($quoted) { $options.ArgumentList = $quoted }
-        if ($Text) {
-            $options.RedirectStandardInput = Join-Path $dir 'in'
-            [IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
-        }
-        $process = Start-Process @options
-        # Windows PowerShell 5.1 loses a process's exit code unless its handle is read while it is still running, as
-        # the next statement after the start and in this function (measured: in a helper, or after it has exited, the
-        # code comes back empty). Without -Wait this is the only thing that keeps "exit 1" different from "exit 3010".
-        $null = $process.Handle
-        [void](Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))")
-        if ($null -eq $process.ExitCode) { throw "External command $([IO.Path]::GetFileName($Exe)) ended but its exit code could not be read." }
+        [void]$process.Start()
+        # Drain both streams for the whole run, so a program that talks a lot can never block on a full pipe.
+        $outTask = $process.StandardOutput.ReadToEndAsync(); $errTask = $process.StandardError.ReadToEndAsync()
+        if ($Text) { $process.StandardInput.Write($Text + "`n"); $process.StandardInput.Close() }
+        Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))"
+        $outText = $outTask.Result; $null = $errTask.Result
         if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
-        if (-not (Test-Path $out)) { return '' }
-        return ([IO.File]::ReadAllText($out)).Trim()
-    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        return $outText.Trim()
+    } finally { $process.Dispose() }
 }
 function Protect-FleetPath([string]$Path, [switch]$UsersRead) {
     $acl = Get-Acl -LiteralPath $Path

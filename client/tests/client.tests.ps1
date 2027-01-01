@@ -560,7 +560,15 @@ try {
         $helperBody = [regex]::Match($installerText, '(?s)function ' + $helper + '\(.*?\n\}\n').Value
         Assert-Check (-not [regex]::IsMatch($helperBody, '(?m)^\s*return \$true\s*$') -and $helperBody) "$helper returns no value that a caller could leak"
     }
-    Assert-Check ($ipBody.Contains('its exit code could not be read')) 'an unreadable exit code is reported explicitly, never as a silent pass or an empty "exit )"'
+    # The rule for the program runner, from what was measured: a process started by Start-Process -PassThru can end
+    # before the next statement runs, and on 5.1 its exit code then comes back empty about once in 30 fast exits. Only
+    # a handle held from creation (.NET Process.Start) cannot lose it. AnyDesk's 9011 and RustDesk's reply both depend on it.
+    Assert-Check ($ipBody.Contains('New-Object Diagnostics.ProcessStartInfo') -and $ipBody.Contains('$process.StartInfo = $psi') -and $ipBody.Contains('[void]$process.Start()')) 'the program runner starts through .NET, so the exit code is held from creation'
+    $ipCode = ($ipBody -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    Assert-Check (-not [regex]::IsMatch($ipCode, 'Start-Process')) 'the program runner never uses Start-Process'
+    Assert-Check ($ipBody.Contains('RedirectStandardInput = [bool]$Text')) 'the runner gives the program a stdin pipe only when text is passed'
+    Assert-Check ($ipBody.Contains('ReadToEndAsync()')) 'the runner drains stdout and stderr for the whole run (a full pipe would block the program)'
+    Assert-Check (-not [regex]::IsMatch($installerText, '(?m)^\s*[^#\n]*throw "[^"\r\n]*\(exit \$\(') -or $installerText.Contains('if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }')) 'no failure message can show an empty exit code without a guard in front of it'
     # The behaviour, on Windows PowerShell 5.1: the real function must tell exit 1, exit 0 and exit 3010 apart.
     if ($IsWindows) {
         $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
