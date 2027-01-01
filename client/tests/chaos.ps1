@@ -92,9 +92,24 @@ Check (-not [string]::IsNullOrWhiteSpace($runningSshd) -and (Test-Path $runningS
 if ($Scenario -eq 'openssh-msi') { Check ($runningSshd -like "$env:ProgramFiles\OpenSSH\*") 'the sshd service runs the MSI-installed binary, not a leftover' }
 else { Check ($runningSshd -like "$env:WINDIR\System32\OpenSSH\*") 'the sshd service runs the Windows-capability binary' }
 if (Test-Path $runningSshd) { & $runningSshd -t 2>$null; $sshdT = $LASTEXITCODE } else { $sshdT = 1 }
+Check ($sshdT -eq 0) "sshd accepts its configuration (sshd -t exit $sshdT)"
 Check (Test-Path (Join-Path $sshDir 'administrators_authorized_keys')) 'admin authorized keys present'
 Check ($null -ne (Get-Service $svc -ErrorAction SilentlyContinue) -and (Get-Service $svc).Status -eq 'Running') 'WireGuard tunnel running'
 foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
+# Port 22 must be reachable only through CrowdFleet's rules. A firewall rule admits traffic to ITS program, so the
+# question is: does any rule outside CrowdFleet admit traffic to an OpenSSH sshd program? (The MSI adds one with a
+# GUID name, Private profile, any source; checking only that our own rules exist let it pass, CI run 53059638581.)
+# Port filters alone are no use: a normal Windows 11 client has dozens of program rules for "Any" port.
+$openSshRules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.Name -like 'CrowdFleet-*') { return $false }
+    $program = "$($_ | Get-NetFirewallApplicationFilter | Select-Object -ExpandProperty Program)"
+    return $program -match '(?i)\\OpenSSH\\sshd\.exe$'
+} | ForEach-Object { $_.Name })
+Check ($openSshRules.Count -eq 0) "no rule outside CrowdFleet admits traffic to an OpenSSH sshd program ($($openSshRules -join ', '))"
+$hubRule = Get-NetFirewallRule -Name 'CrowdFleet-SSH-HubOnly' -ErrorAction SilentlyContinue
+$hubFrom = if ($hubRule) { (@($hubRule | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }) -join ',') } else { '' }
+Check ($hubRule -and $hubFrom -eq '10.222.0.1') "SSH is allowed from the hub address only ($hubFrom)"
+Check ($port22.Count -eq 0) "no rule outside CrowdFleet admits TCP 22 ($($port22 -join ', '))"
 Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
 $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContinue
 Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task present (SYSTEM, startup + hourly)'
