@@ -3,7 +3,7 @@ Chaos harness for the Windows installer (CI only). Two phases:
   -Phase break   : put the machine into a broken/worst-case state before the install runs.
   -Phase verify  : assert the installed machine is fully controllable (or, with -ExpectFailLane,
                    that exactly that lane failed while everything else came up).
-Scenarios: broken-acl, openssh-msi, half-install, offline-anydesk, localized-admin, clean.
+Scenarios: broken-acl, openssh-msi, half-install, offline-anydesk, localized-admin, offline-wu, clean.
 Exits non-zero on any failed assertion.
 #>
 param(
@@ -63,6 +63,18 @@ if ($Phase -eq 'break') {
             }
             'black-holed download.anydesk.com via hosts'
         }
+        'offline-wu' {
+            # Windows Update is unreachable and the OpenSSH capability is absent, so the installer must try to fetch it
+            # from Windows Update, fail or time out there, and fall back to the signed MSI without hanging.
+            $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
+            foreach ($name in 'download.windowsupdate.com', 'fe2cr.update.microsoft.com', 'ctldl.windowsupdate.com', 'tlu.dl.delivery.mp.microsoft.com') {
+                if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($name)) -Quiet)) { Add-Content -LiteralPath $hosts -Value "127.0.0.1 $name" }
+            }
+            Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction SilentlyContinue | Where-Object State -eq 'Installed' | ForEach-Object {
+                Remove-WindowsCapability -Online -Name $_.Name -ErrorAction SilentlyContinue | Out-Null
+            }
+            'black-holed Windows Update; OpenSSH capability removed'
+        }
         'unblock-anydesk' {
             $hosts = "$env:WINDIR\System32\drivers\etc\hosts"
             (Get-Content -LiteralPath $hosts) | Where-Object { $_ -notmatch 'download\.anydesk\.com' } | Set-Content -LiteralPath $hosts
@@ -89,7 +101,7 @@ Check ((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running' -an
 $svcPath = [string](Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue).PathName
 $runningSshd = if ($svcPath -match '^"([^"]+)"') { $Matches[1] } else { ($svcPath -split '\s+')[0] }
 Check (-not [string]::IsNullOrWhiteSpace($runningSshd) -and (Test-Path $runningSshd)) "the sshd service points at a real binary ($runningSshd)"
-if ($Scenario -eq 'openssh-msi') { Check ($runningSshd -like "$env:ProgramFiles\OpenSSH\*") 'the sshd service runs the MSI-installed binary, not a leftover' }
+if ($Scenario -in 'openssh-msi', 'offline-wu') { Check ($runningSshd -like "$env:ProgramFiles\OpenSSH\*") 'the sshd service runs the MSI-installed binary, not a leftover' }
 else { Check ($runningSshd -like "$env:WINDIR\System32\OpenSSH\*") 'the sshd service runs the Windows-capability binary' }
 if (Test-Path $runningSshd) { & $runningSshd -t 2>$null; $sshdT = $LASTEXITCODE } else { $sshdT = 1 }
 Check ($sshdT -eq 0) "sshd accepts its configuration (sshd -t exit $sshdT)"
@@ -162,6 +174,12 @@ if ($Scenario -eq 'localized-admin') {
 }
 
 switch ($Scenario) {
+    'offline-wu' {
+        Check ($lastRun -match 'OpenSSH Server: Windows capability unavailable') 'the installer saw that the capability could not be obtained'
+        Check ($lastRun -match 'OpenSSH Server: installed from the signed MSI into') 'the installer fell back to the signed MSI by itself (no parameter)'
+        Check ($runningSshd -like "$env:ProgramFiles\OpenSSH\*") "the sshd service runs the MSI binary ($runningSshd)"
+        Check ($lastRun -match 'OpenSSH MSI signer: [^\r\n]*\bO=Microsoft Corporation\b') 'the MSI signer is Microsoft Corporation (O= field)'
+    }
     'openssh-msi' {
         Check ($lastRun -match 'OpenSSH Server: installed from the signed MSI into') 'the installer logged that OpenSSH came from the signed MSI'
         Check ($lastRun -notmatch 'OpenSSH Server: using the Windows capability') 'the capability path was not used'

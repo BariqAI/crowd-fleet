@@ -140,6 +140,8 @@ jobs:
           - { os: windows-11-arm, scenario: half-install, preinstall: true }
           - { os: windows-2022, scenario: localized-admin }
           - { os: windows-2025, scenario: localized-admin }
+          - { os: windows-2022, scenario: offline-wu }
+          - { os: windows-2025, scenario: offline-wu }
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
     steps:
