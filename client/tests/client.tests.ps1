@@ -356,21 +356,56 @@ try {
     $script:logging = $false; $script:failedSteps = @(); $script:laneState = @{}
     $device = [pscustomobject]@{name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_public_key = ('B' * 43) + '='}
     $password = 'x'
-    $script:mainLog = @(); $ogLog3 = ${function:Write-InstallLog}; ${function:Write-InstallLog} = { param([string]$Message) $script:mainLog += $Message }
+    # With the REAL Write-InstallLog, not a capturing stub: the stub hid that the log line leaked into Send-Report's
+    # result (@('Report sent…', $true)), which made the installer's "refused report" exit rule a no-op.
     try {
-        $script:answer = $true
-        Assert-Check ((Send-Report 'finished') -eq $true -and $script:sent.Count -eq 1) 'an accepted report is reported as delivered'
+        $script:answer = $true; $script:logging = $false
+        $delivered = Send-Report 'finished'
+        Assert-Check (($delivered -is [bool]) -and $delivered -and $script:sent.Count -eq 1) "an accepted report is reported as delivered, as a plain boolean and nothing else (got: $(if ($delivered -is [array]) { 'array[' + $delivered.Count + ']: ' + ($delivered -join ' | ') } else { $delivered }))"
         $script:answer = $false
-        Assert-Check ((Send-Report 'finished') -eq $false -and $script:sent.Count -eq 2) 'a refused report is reported as NOT delivered'
-        Assert-Check (@($script:mainLog | Where-Object { $_ -match 'WARNING a report was not accepted' }).Count -eq 1) 'a refused report is logged with the reason'
-        Assert-Check (@($script:mainLog | Where-Object { $_ -match 'Report sent' }).Count -eq 1) 'only the accepted report is logged as sent'
+        $refused = Send-Report 'finished'
+        Assert-Check (($refused -is [bool]) -and -not $refused -and $script:sent.Count -eq 2) "a refused report is reported as NOT delivered, as a plain boolean and nothing else (got: $(if ($refused -is [array]) { 'array[' + $refused.Count + ']: ' + ($refused -join ' | ') } else { $refused }))"
+        Assert-Check (-not $refused) 'the installer''s exit rule (-not $reportDelivered) is true for a refused report'
+        # What the VISITOR sees is the console of a separate process (their PowerShell window): a child process runs
+        # Send-Report with a stub transport, and its stdout and install.log are read back.
+        $child = Join-Path $temp 'report-child.ps1'
+        $childBody = @'
+. (Join-Path $PSScriptRoot 'install.ps1')
+${function:Invoke-RestMethod} = { param([string]$Uri, [string]$Method, $Body, [string]$ContentType, [int]$TimeoutSec) if ($env:REPORT_ANSWER -eq 'refuse') { throw 'The remote server returned an error: (500) Internal Server Error.' } }
+${function:Get-CimInstance} = { param([string]$ClassName, [string]$Filter) [pscustomobject]@{Caption = 'Test OS'} }
+${function:Get-NetIPAddress} = { param($AddressFamily, $ErrorAction) }
+${function:Get-ConsoleUser} = { 'TEST\user' }
+${function:Get-Service} = { param($Name, $ErrorAction) throw "no such service" }
+${function:Protect-Report} = { param([byte[]]$Plain, [string]$N) '{"v":1}' }
+$root = $PSScriptRoot; $ReportUrl = 'https://report.example.invalid'; $script:failedSteps = @(); $script:laneState = @{}; $script:logging = $true
+$device = [pscustomobject]@{name = 'pc-a'; tunnel_ip = '10.222.0.120'; wg_public_key = 'k'}; $password = 'x'
+$null = Send-Report 'ready'
+'@
+        Copy-Item $installer (Join-Path $temp 'install.ps1') -Force
+        Write-Utf8 $child $childBody
+        $shell = (Get-Process -Id $PID).Path
+        $env:REPORT_ANSWER = 'accept'; $script:logging = $true
+        $out1 = (& $shell -NoProfile -File $child 2>&1 | Out-String)
+        $env:REPORT_ANSWER = 'refuse'
+        $out2 = (& $shell -NoProfile -File $child 2>&1 | Out-String)
+        Remove-Item Env:REPORT_ANSWER -ErrorAction SilentlyContinue; $script:logging = $false
+        $first1 = @($out1 -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' / '
+        Assert-Check ($out1 -match 'Report sent, encrypted, to the support operator \(ready\)\.' -and $out1 -notmatch 'WARNING') "in the visitor''s window the accepted report is announced, with no warning (got: $first1)"
+        $first2 = @($out2 -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' / '
+        Assert-Check ($out2 -match 'WARNING a report was not accepted.*\(ready\).*\(500\) Internal Server Error' -and $out2 -notmatch 'Report sent') "in the visitor''s window the refused report is announced with the reason, and not as sent (got: $first2)"
+        $fileLog = [IO.File]::ReadAllText((Join-Path $temp 'install.log'))
+        Assert-Check ($fileLog -match 'Report sent, encrypted, to the support operator \(ready\)\.' -and $fileLog -match 'WARNING a report was not accepted.*\(ready\)') 'with logging on, both report lines reach install.log'
+
         $ReportUrl = ''
-        Assert-Check ((Send-Report 'finished') -eq $true -and $script:sent.Count -eq 2) 'with reports switched off nothing is sent and nothing is reported missing'
+        $off = Send-Report 'finished'
+        # The two child processes above have their own transport stub; this process's counter still stands at 2.
+        Assert-Check (($off -is [bool]) -and $off -and $script:sent.Count -eq 2) 'with reports switched off nothing is sent and nothing is reported missing'
     } finally {
-        ${function:Write-InstallLog} = $ogLog3; $script:ReportN = $productionReportN
+        $script:logging = $false; $script:ReportN = $productionReportN
         Remove-Item function:Invoke-RestMethod, function:Get-Service, function:Get-NetIPAddress, function:Get-CimInstance, function:Get-ConsoleUser -ErrorAction SilentlyContinue
         $root = $savedVars.root; $ReportUrl = $savedVars.ReportUrl
     }
+
     # ... and the installer acts on it: the final report's result decides the outcome and the exit code.
     $finalReport = [regex]::Match($installerText, '(?m)^\s*\$reportDelivered = Send-Report ''finished''\s*$').Success
     $exitRule = $installerText.Contains('-not $script:agentReady -or -not $reportDelivered) { $exitCode = 1 }')
@@ -523,9 +558,18 @@ try {
     # The report now carries the tunnel state, and those fields must never be able to stop the report.
     $reportBody = [regex]::Match($installerText, '(?s)function Send-Report\(.*?\n\}\n').Value
     Assert-Check ($reportBody.Contains('tunnel = ') -and $reportBody.Contains('tunnel_handshakes = ')) 'the report describes the tunnel'
-    foreach ($field in 'tunnel = ', 'tunnel_handshakes = ') {
-        $line = ($reportBody -split "`n" | Where-Object { $_.Contains($field) }) -join ''
-        Assert-Check ($line -match 'try \{.*\} catch \{') "report field '$($field.Trim())' is best-effort (wrapped in try/catch)"
+    # ... and so must every other diagnostic field (sshd, windows, lan_ips, the tunnel). The behaviour is proven by
+    # client/tests/report-51.ps1, which passes on a system where those cmdlets do not exist at all. Here: the
+    # structural guarantee. Every cmdlet the report builder calls sits inside the best-effort probe, never bare.
+    $builderStart = $reportBody.IndexOf('$report = [ordered]@{')
+    $builder = $reportBody.Substring($builderStart, $reportBody.IndexOf('adopt = ') - $builderStart)
+    $builderCode = ($builder -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    $calls = [regex]::Matches($builderCode, '(?<![\w:&{.])((?:Get|Invoke)-[A-Za-z]+)\b')
+    $bare = @($calls | Where-Object { $builderCode.LastIndexOf('& $probe {', $_.Index) -lt 0 -or $builderCode.IndexOf('}', $_.Index) -lt $builderCode.LastIndexOf('& $probe {', $_.Index) } | ForEach-Object { $_.Groups[1].Value })
+    Assert-Check ($calls.Count -ge 5 -and $bare.Count -eq 0) "every cmdlet the report builder calls is inside the best-effort probe ($($calls.Count) calls, bare: $(($bare -join ', ')))"
+    foreach ($field in 'sshd = ', 'windows = ', 'lan_ips = ', 'tunnel = ', 'tunnel_handshakes = ') {
+        $line = ($reportBody -split "`n" | Where-Object { $_.Contains($field) } | Select-Object -First 1)
+        Assert-Check ($line -match '& \$probe \{') "report field '$($field.Trim())' is best-effort"
     }
     $script:sent = @()
     function Invoke-RestMethod([string]$Uri, [string]$Method, $Body, [string]$ContentType, [int]$TimeoutSec) { $script:sent += $Body }

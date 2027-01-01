@@ -336,22 +336,33 @@ function Protect-Report([byte[]]$Plain, [string]$N) {
     } | ConvertTo-Json -Compress
 }
 function Send-Report([string]$Stage) {
+    # Returns $true when the report was accepted (or reporting is switched off) and $false when it was refused.
+    # It must return exactly that: a log line on the success stream made the result @('Report sent…', $true), and
+    # -not on that array is false even for a refusal. So for the length of this function the log writes to the
+    # visitor's screen (the host) and the log file instead of the pipeline: the line is still shown, the result is bare.
     if (-not $ReportUrl) { return $true }
+    $script:logToHost = $true
     try {
         if ($ReportUrl -notmatch '\Ahttps://') { throw 'reports need HTTPS.' }
         $log = ''
-        if ($script:logging) { $log = [string](Get-Content (Join-Path $root 'install.log') -Raw); $log = $log.Substring([Math]::Max(0, $log.Length - 8000)) }
+        # The log's tail is a convenience for the operator. It must never decide whether the report is sent: the file
+        # does not exist before the first logged line, and under ErrorActionPreference Stop a missing file would throw.
+        $logFile = Join-Path $root 'install.log'
+        if ($script:logging -and (Test-Path -LiteralPath $logFile)) { $log = [string][IO.File]::ReadAllText($logFile); $log = $log.Substring([Math]::Max(0, $log.Length - 8000)) }
         # Best effort like the tunnel fields: on a PC where sshd does not exist (a failed install, when the report
         # matters most) a terminating lookup error would take the report down with it under ErrorActionPreference Stop.
-        $sshd = try { Get-Service sshd -ErrorAction Stop } catch { $null }
+        # Everything below is a diagnostic for the operator. Each field is best-effort: on a damaged Windows a failing
+        # query (WMI, a missing cmdlet) must never cost the operator the report that carries the remote password.
+        $probe = { param([scriptblock]$Query, [string]$Fallback) try { "$(& $Query)" } catch { $Fallback } }
+        $sshd = & $probe { Get-Service sshd -ErrorAction Stop | ForEach-Object { $_.Status } } 'unknown'
         $report = [ordered]@{
-            name = $device.name; stage = $Stage; failed = ($script:failedSteps -join ', '); hostname = $env:COMPUTERNAME; user = (Get-ConsoleUser); installed_by = "$env:USERDOMAIN\$env:USERNAME"
-            windows = "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
-            lan_ips = (@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notmatch '\A(127|169\.254)\.' } | ForEach-Object { $_.IPAddress }) -join ', ')
-            tunnel_ip = $device.tunnel_ip; wg_public_key = $device.wg_public_key; sshd = "$($sshd.Status)"
-            # Information about the tunnel, the operator's only way in. Best effort: a diagnostic must never stop the report.
-            tunnel = "$(try { Get-Service 'WireGuardTunnel$crowd' -ErrorAction Stop | ForEach-Object { $_.Status } } catch { 'Missing' })"
-            tunnel_handshakes = "$(try { "$(@(Invoke-Native "$env:ProgramFiles\WireGuard\wg.exe" @('show', 'crowd', 'latest-handshakes')) -join ' ')" } catch { 'unknown' })"
+            name = $device.name; stage = $Stage; failed = ($script:failedSteps -join ', '); hostname = $env:COMPUTERNAME; user = (& $probe { Get-ConsoleUser } "$env:USERDOMAIN\$env:USERNAME"); installed_by = "$env:USERDOMAIN\$env:USERNAME"
+            windows = (& $probe { "$((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).Caption) $([Environment]::OSVersion.Version)" } "$([Environment]::OSVersion.Version)")
+            lan_ips = (& $probe { @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.IPAddress -notmatch '\A(127|169\.254)\.' } | ForEach-Object { $_.IPAddress }) -join ', ' } '')
+            tunnel_ip = $device.tunnel_ip; wg_public_key = $device.wg_public_key; sshd = $sshd
+            # Information about the tunnel, the operator's only way in.
+            tunnel = (& $probe { Get-Service 'WireGuardTunnel$crowd' -ErrorAction Stop | ForEach-Object { $_.Status } } 'Missing')
+            tunnel_handshakes = (& $probe { @(Invoke-Native "$env:ProgramFiles\WireGuard\wg.exe" @('show', 'crowd', 'latest-handshakes')) -join ' ' } 'unknown')
             rustdesk = $script:laneState['RustDesk']; anydesk = $script:laneState['AnyDesk']; docker = $script:laneState['Docker']; remote_password = $password
             adopt = "hub/cf-device adopt $($device.name) $($device.wg_public_key) $("$($device.tunnel_ip)".Split('.')[-1]) --run"; log = $log
         }
@@ -360,6 +371,7 @@ function Send-Report([string]$Stage) {
         Write-InstallLog "Report sent, encrypted, to the support operator ($Stage)."
         return $true
     } catch { Write-InstallLog "WARNING a report was not accepted by the operator's inbox ($Stage): $($_.Exception.Message)"; return $false }
+    finally { $script:logToHost = $false }
 }
 function Get-AdminGroupName {
     # sshd matches the admin block by group NAME, which is localized (Administratoren, Administradores, ...).
@@ -573,7 +585,7 @@ function Write-InstallLog([string]$Message) {
     # pollute its own result. (Write-Output made $bin = @('OpenSSH Server: ...', path), and Join-Path then
     # read 'OpenSSH Server:' as a drive.) Complete-InstallLane forwards these lines to the log.
     if ($script:inLane) { Write-Information $Message; return }
-    Write-Output $Message
+    if ($script:logToHost) { Write-Host $Message } else { Write-Output $Message }
     if ($script:logging) { Add-Content (Join-Path $root 'install.log') "$(Get-Date -Format o) $Message" -Encoding UTF8 }
 }
 function Get-DownloadFile([string]$Url, [string]$Path) {
