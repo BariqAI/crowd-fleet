@@ -25,12 +25,23 @@ jobs:
       - run: pwsh -NoProfile -File client/tests/client.tests.ps1
 
   signatures:
-    runs-on: ubuntu-latest
+    # Also on Windows: git there converts line endings in a plain checkout, and a signature over converted bytes
+    # would be rejected by every PC. The signed files are pinned to LF in .gitattributes; this proves it holds.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
     needs: [hub, client]
     steps:
       - uses: actions/checkout@v4
-      # Enforced once the first signed release lands; before that this job only warns.
-      - run: |
+      - run: git config --global core.autocrlf false
+      - shell: bash
+        run: |
+          # Treat the checkout as a signing checkout with the most hostile line-ending setting.
+          git config core.autocrlf true
+          git rm -q --cached -r . && git reset -q --hard HEAD
+          echo "line endings after a forced autocrlf=true checkout:"; git ls-files --eol client/agent.ps1 client/config.json install.ps1
           if ls client/*.sig >/dev/null 2>&1; then
             bash scripts/verify-release.sh
           else

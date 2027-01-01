@@ -660,6 +660,24 @@ try {
         Assert-Check ($msg -ceq 'returned') "Invoke-Program with stdin text still works (got: $msg)"
     }
     Assert-Check ([regex]::IsMatch($installerText, "(?s)Wait-CrowdProcess \`$dism 480.*?using the signed MSI")) 'a failed or stopped capability install still falls back to the signed MSI'
+    # Signatures are computed over exact bytes. A checkout that converts line endings (git's autocrlf on Windows)
+    # would make every PC reject the signed files. The signed artifacts are therefore pinned to LF, and no signed
+    # file may contain a CR.
+    $attributes = Join-Path $repo '.gitattributes'
+    $attrText = if (Test-Path $attributes) { [IO.File]::ReadAllText($attributes) } else { '' }
+    foreach ($signed in 'client/agent.ps1', 'client/config.json') {
+        Assert-Check ($attrText -match ('(?m)^\s*' + [regex]::Escape($signed) + '\s+text eol=lf\s*$')) "$signed is pinned to LF line endings in .gitattributes"
+    }
+    Assert-Check ($attrText -match '(?m)^\s*install\.ps1\s+text eol=lf\s*$') 'install.ps1 is pinned to LF line endings in .gitattributes'
+    Assert-Check ($attrText -match '(?m)^\s*\*\.ps1\s+text eol=lf\s*$' -and $attrText -match '(?m)^\s*\*\.sig\s+|(?m)^\s*client/[a-z]+\.sig\s+text eol=lf\s*$') 'scripts and signatures are pinned to LF line endings in .gitattributes'
+    foreach ($signed in 'client/agent.ps1', 'client/config.json', 'install.ps1') {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $repo $signed))
+        $cr = @($bytes | Where-Object { $_ -eq 13 }).Count
+        Assert-Check ($cr -eq 0) "$signed contains no carriage return ($cr found): a CR added by an editor or a checkout would break its signature or its pasted form"
+    }
+    # The committed signature verifies against the bytes in the working tree (the same check CI's signatures job runs).
+    $sigB64 = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $repo 'client/agent.sig'))).Trim()
+    Assert-Check (Assert-CrowdSignature ([IO.File]::ReadAllBytes((Join-Path $repo 'client/agent.ps1'))) $sigB64 $public.e $public.n) 'the committed agent signature verifies against the working-tree agent bytes'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
     Write-Output "ALL $checks CHECKS PASSED"

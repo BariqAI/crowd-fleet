@@ -1,0 +1,14 @@
+# Signatures are computed over exact bytes. A checkout that converts line endings would make every PC reject the
+# signed files, so the signed artifacts and the installer that embeds their verification are byte-exact everywhere.
+client/agent.ps1  text eol=lf
+client/agent.sig  text eol=lf
+client/config.json text eol=lf
+client/config.sig  text eol=lf
+install.ps1      text eol=lf
+index.html       text eol=lf
+# PowerShell scripts and workflows that CI runs or parses: the same bytes on every machine.
+*.ps1            text eol=lf
+*.yml            text eol=lf
+*.sh             text eol=lf
+hub/cf-device    text eol=lf
+hub/cf-inbox     text eol=lf
