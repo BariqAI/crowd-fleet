@@ -765,6 +765,10 @@ $null = Send-Report 'ready'
     Assert-Check (Assert-CrowdSignature ([IO.File]::ReadAllBytes((Join-Path $repo 'client/agent.ps1'))) $sigB64 $public.e $public.n) 'the committed agent signature verifies against the working-tree agent bytes'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'
+    # The page must not promise that nothing needs copying without saying what to do when the report is not
+    # delivered: the passwords then exist only on the PC's screen.
+    Assert-Check (-not [regex]::IsMatch($page, '(?s)Nothing needs to be copied by hand\.(?!.{0,400}NOT DELIVERED)')) 'the setup page does not promise that nothing needs copying without the NOT DELIVERED instruction nearby'
+    Assert-Check ($page.Contains('<b>NOT DELIVERED</b>') -and $page.Contains('photograph the window') -and $page.Contains('<kbd>Hostname</kbd>')) 'the setup page tells the visitor to photograph the window when the report is not delivered'
     Write-Output "ALL $checks CHECKS PASSED"
 } catch {
     Write-Error $_ -ErrorAction Continue
