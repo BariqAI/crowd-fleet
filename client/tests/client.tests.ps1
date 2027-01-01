@@ -510,6 +510,24 @@ $null = Send-Report 'ready'
     $tunnelText = Get-CrowdConf $cfg $dev $existing
     $keyA = ('A' * 43) + '='
     Assert-Check ($tunnelText.Contains("PrivateKey = $keyA") -and $tunnelText.Contains('Address = 10.222.0.121/32') -and -not $tunnelText.Contains($recordB.wg_private_key)) 'Get-CrowdConf keeps the tunnel''s own key and address (existing behaviour, the reason the record must follow)'
+    # The agent re-applies the firewall hourly on every PC, so it must close the same OpenSSH rules the installer does.
+    # (It carried an older copy that only disabled the rule named OpenSSH-Server-In-TCP.)
+    $agentFirewall = [regex]::Match((Get-Content $agent -Raw), '(?ms)^function Set-FleetFirewall\(.*?\n\}').Value; $installerFirewall = [regex]::Match((Get-Content $installer -Raw), '(?ms)^function Set-FleetFirewall\(.*?\n\}').Value
+    Assert-Check ($agentFirewall -ceq $installerFirewall -and $agentFirewall.Contains('OpenSSH\\sshd')) 'the agent closes the OpenSSH firewall gap exactly as the installer does (same function)'
+    # The agent's self-update swap. Windows PowerShell 5.1 turns $null into an empty backup path and the call throws
+    # ("The path is not of a legal form"; measured on a real PC), so no agent update could ever be applied.
+    $agentText = Get-Content $agent -Raw
+    Assert-Check (-not [regex]::IsMatch($agentText, 'IO\.File\]::Replace\([^\r\n]*,\s*\$null\)')) 'the agent''s self-update never passes $null as the backup path'
+    Assert-Check ($agentText.Contains('[IO.File]::Replace($temp, $PSCommandPath, [NullString]::Value)')) 'the agent''s self-update uses a real null for the backup path'
+    # ... and the behaviour, with real files, wherever the suite runs
+    $swapDir = Join-Path $temp 'agent-swap'; New-Item -ItemType Directory -Path $swapDir | Out-Null
+    $liveFile = Join-Path $swapDir 'agent.ps1'; $tempFile = Join-Path $swapDir 'agent.update.ps1'
+    Write-Utf8 $liveFile 'old agent'; Write-Utf8 $tempFile 'new agent'
+    $swapOk = $false; $swapError = ''
+    try { [IO.File]::Replace($tempFile, $liveFile, [NullString]::Value); $swapOk = ([IO.File]::ReadAllText($liveFile) -ceq 'new agent') } catch { $swapError = $_.Exception.Message }
+    Assert-Check ($swapOk) "the self-update swap replaces the file with the new agent ($swapError)"
+    Assert-Check (-not (Test-Path $tempFile)) 'the self-update swap consumes the temporary file'
+
     Assert-Check ($dev.wg_public_key -cne $recordA.wg_public_key) 'before alignment the record and the tunnel disagree (the setup of the bug)'
 
     # A device record the hub issued can carry rustdesk_password (cf-device new --rustdesk-password). Aligning the record
