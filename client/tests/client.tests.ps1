@@ -500,7 +500,10 @@ try {
     # The behaviour, with real processes: a short one passes, a long one is stopped with its child, and a bystander survives.
     $sleepCmd = if ($IsWindows) { 'Start-Sleep' } else { 'sleep' }
     $quick = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "exit 0"' -PassThru
-    Assert-Check (Wait-CrowdProcess $quick 30 'quick test process') 'a process that ends in time is waited for and passes'
+    $quickOk = $true; try { Wait-CrowdProcess $quick 30 'quick test process' } catch { $quickOk = $false }
+    Assert-Check ($quickOk -and $quick.HasExited) 'a process that ends in time is waited for and passes'
+    $returnsNothing = @(Wait-CrowdProcess $quick 30 'quick test process')
+    Assert-Check ($returnsNothing.Count -eq 0) 'the wait helper returns nothing, so it cannot leak into a caller''s output'
     $bystander = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 60"' -PassThru
     $slow = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 60"' -PassThru
     $watch = [Diagnostics.Stopwatch]::StartNew(); $threw = ''
@@ -532,6 +535,47 @@ try {
     }
     Assert-Check ($installerText.Contains("Wait-CrowdProcess `$process 120") -and $installerText.Contains("Wait-CrowdProcess `$dism 480") -and $installerText.Contains("Wait-CrowdProcess `$process 600")) 'the short calls, the capability install and the installers each have a deadline'
     Assert-Check ($installerText.Contains("} catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }")) 'a failed or stopped winget still falls back to the signed MSI'
+    # Windows PowerShell 5.1 loses a process's exit code unless its handle is read as the next statement after the
+    # start, in the launching function (measured on a runner: in a helper, or after the process has exited, the code
+    # comes back empty). Every waited launch must follow that rule, and a code that cannot be read is an explicit failure.
+    $lines = $installerText -split "`n"
+    $launchIndexes = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '\SStart-Process\b' -and $lines[$i] -notmatch '^\s*#' -and $lines[$i] -notmatch 'function |-Verb RunAs|--silent-install' ) { $i } })
+    $unhandled = @()
+    foreach ($i in $launchIndexes) {
+        $line = $lines[$i]
+        if ($line -match "Start-Process .*-PassThru\) ") { continue }   # inline in the wsl.exe calls: exit code not used
+        $next = if ($i + 1 -lt $lines.Count) { $lines[$i + 1] } else { '' }
+        $commentOrBlank = $next -match '^\s*(#.*)?$'
+        $j = $i + 1
+        while ($commentOrBlank -and $j + 1 -lt $lines.Count -and $lines[$j] -match '^\s*(#.*)?$') { $j++; $commentOrBlank = $true }
+        $nextCode = $lines[$j]
+        if ($nextCode -notmatch '^\s*\$null = \$\w+\.Handle\s*$') { $unhandled += "line $($i + 1): $($line.Trim())" }
+    }
+    Assert-Check ($unhandled.Count -eq 0) "every waited process has its handle read as the next statement ($($unhandled -join ' | '))"
+    Assert-Check (-not [regex]::IsMatch($installerText, '(?m)^\s*[^#\n]*try \{ \$null = \$\w+\.Handle \} catch')) 'the handle read is never wrapped in try/catch (a swallowed failure there loses the exit code)'
+    Assert-Check (-not $installerText.Contains('Start-CrowdProcess(')) 'the unused helper that piped the wait to Out-Null is gone'
+    $ipBody = [regex]::Match($installerText, '(?s)function Invoke-Program\(.*?\n\}\n').Value
+    Assert-Check (-not [regex]::IsMatch($ipBody, 'Wait-CrowdProcess [^\n]*\| Out-Null')) 'Invoke-Program does not pipe the wait into Out-Null'
+    foreach ($helper in 'Wait-CrowdProcess', 'Wait-CrowdProcessTree', 'Stop-CrowdProcessTree', 'Get-CrowdChildIds') {
+        $helperBody = [regex]::Match($installerText, '(?s)function ' + $helper + '\(.*?\n\}\n').Value
+        Assert-Check (-not [regex]::IsMatch($helperBody, '(?m)^\s*return \$true\s*$') -and $helperBody) "$helper returns no value that a caller could leak"
+    }
+    Assert-Check ($ipBody.Contains('its exit code could not be read')) 'an unreadable exit code is reported explicitly, never as a silent pass or an empty "exit )"'
+    # The behaviour, on Windows PowerShell 5.1: the real function must tell exit 1, exit 0 and exit 3010 apart.
+    if ($IsWindows) {
+        $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $seen = @{}
+        foreach ($n in 1, 0, 3010, 3) {
+            $msg = ''
+            try { $null = Invoke-Program $psExe @('-NoProfile', '-Command', "exit $n"); $msg = 'returned' } catch { $msg = $_.Exception.Message }
+            $seen[$n] = $msg
+        }
+        Assert-Check ($seen[0] -ceq 'returned') "Invoke-Program: exit 0 returns (got: $($seen[0]))"
+        foreach ($n in 1, 3, 3010) { Assert-Check ($seen[$n] -match "\(exit $n\)\.$") "Invoke-Program: exit $n is reported as exit $n (got: $($seen[$n]))" }
+        $msg = ''
+        try { $null = Invoke-Program $psExe @('-NoProfile', '-Command', 'Write-Output ("[" + [Console]::In.ReadLine() + "]")') 'two words'; $msg = 'returned' } catch { $msg = $_.Exception.Message }
+        Assert-Check ($msg -ceq 'returned') "Invoke-Program with stdin text still works (got: $msg)"
+    }
     Assert-Check ([regex]::IsMatch($installerText, "(?s)Wait-CrowdProcess \`$dism 480.*?using the signed MSI")) 'a failed or stopped capability install still falls back to the signed MSI'
     $page = Get-Content (Join-Path $repo 'index.html') -Raw
     Assert-Check ($page.Contains("'$Base/install.ps1'") -and $page.Contains('[scriptblock]::Create(') -and $page.Contains('-bor 3072')) 'setup page builds the pasted command for the default Base'

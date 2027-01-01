@@ -84,36 +84,50 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     if ($null -eq $code -or $code -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $code)." }
     return $output
 }
+function Get-CrowdChildIds([int]$ParentId) {
+    # Best effort: the system query can be unavailable on a damaged Windows; an empty answer then is acceptable.
+    try { return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ParentId" -ErrorAction Stop | ForEach-Object { [int]$_.ProcessId }) } catch { return @() }
+}
 function Stop-CrowdProcessTree($Process) {
     # Stops ONE process, the one this installer started, and the children it spawned (found by parent id, never by name).
     # Looking up the children is best effort: if the system query is unavailable, the process itself is still stopped.
     if (-not $Process -or $Process.HasExited) { return }
-    $children = @()
-    try { $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Process.Id)" -ErrorAction Stop | ForEach-Object { $_.ProcessId }) } catch { }
-    foreach ($childId in $children) { $c = Get-Process -Id $childId -ErrorAction SilentlyContinue; if ($c) { Stop-CrowdProcessTree $c } }
+    foreach ($childId in @(Get-CrowdChildIds $Process.Id)) { $c = Get-Process -Id $childId -ErrorAction SilentlyContinue; if ($c) { Stop-CrowdProcessTree $c } }
     try { $Process.Kill() } catch { }
     try { [void]$Process.WaitForExit(10000) } catch { }
 }
 function Wait-CrowdProcess($Process, [int]$Seconds, [string]$What) {
-    # Nothing in this installer may wait forever. Returns $true when the process ended; on a timeout it stops that
+    # Nothing in this installer may wait forever. Returns nothing when the process ended; on a timeout it stops that
     # process tree and throws, so the caller's own failure handling (a fallback, a failed step, NOT FINISHED) runs.
-    # Windows PowerShell 5.1: cache the handle first, or ExitCode can be lost when a process ends very quickly.
-    try { $null = $Process.Handle } catch { }
     if (-not $Process.WaitForExit($Seconds * 1000)) {
         Stop-CrowdProcessTree $Process
         throw "$What did not finish within $Seconds seconds and was stopped."
     }
-    return $true
 }
-function Start-CrowdProcess([string]$Exe, [string]$Arguments, [int]$Seconds, [string]$What, [hashtable]$Extra) {
-    # Start-Process without -Wait, then a bounded wait. -Wait blocks until the process AND everything it spawned exits,
-    # which for a vendor installer that leaves a tray program behind can be forever.
-    $options = @{FilePath = $Exe; PassThru = $true}
-    if ($Arguments) { $options.ArgumentList = $Arguments }
-    if ($Extra) { foreach ($key in $Extra.Keys) { $options[$key] = $Extra[$key] } }
-    $process = Start-Process @options
-    Wait-CrowdProcess $process $Seconds $What | Out-Null
-    return $process
+function Wait-CrowdProcessTree($Process, [int]$Seconds, [string]$What) {
+    # Like Wait-CrowdProcess, but also waits for the processes the started one spawned, and theirs, until none is left.
+    # msiexec hands an administrative extraction to a child msiexec and exits first; returning at the parent's exit
+    # left wg.exe half-written. -Wait gave this for free, and could wait forever; this gives it with a deadline.
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    Wait-CrowdProcess $Process $Seconds $What
+    while ($true) {
+        $alive = @()
+        $queue = New-Object System.Collections.Queue
+        foreach ($id in @(Get-CrowdChildIds $Process.Id)) { $queue.Enqueue($id) }
+        $seen = @{}
+        while ($queue.Count) {
+            $id = [int]$queue.Dequeue()
+            if ($seen.ContainsKey($id)) { continue }; $seen[$id] = $true
+            $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+            if ($p -and -not $p.HasExited) { $alive += $p; foreach ($child in @(Get-CrowdChildIds $id)) { $queue.Enqueue($child) } }
+        }
+        if (-not $alive.Count) { return }
+        if ((Get-Date) -gt $deadline) {
+            foreach ($p in $alive) { Stop-CrowdProcessTree $p }
+            throw "$What did not finish within $Seconds seconds and was stopped."
+        }
+        Start-Sleep -Seconds 1
+    }
 }
 function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
     # GUI programs (wireguard, rustdesk, AnyDesk) leave $LASTEXITCODE unset under &, and Windows PowerShell
@@ -130,7 +144,12 @@ function Invoke-Program([string]$Exe, [string[]]$Arguments, [string]$Text) {
             [IO.File]::WriteAllBytes($options.RedirectStandardInput, [Text.Encoding]::ASCII.GetBytes($Text + "`n"))
         }
         $process = Start-Process @options
-        Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))" | Out-Null
+        # Windows PowerShell 5.1 loses a process's exit code unless its handle is read while it is still running, as
+        # the next statement after the start and in this function (measured: in a helper, or after it has exited, the
+        # code comes back empty). Without -Wait this is the only thing that keeps "exit 1" different from "exit 3010".
+        $null = $process.Handle
+        [void](Wait-CrowdProcess $process 120 "External command $([IO.Path]::GetFileName($Exe))")
+        if ($null -eq $process.ExitCode) { throw "External command $([IO.Path]::GetFileName($Exe)) ended but its exit code could not be read." }
         if ($process.ExitCode -ne 0) { throw "External command $([IO.Path]::GetFileName($Exe)) failed (exit $($process.ExitCode))." }
         if (-not (Test-Path $out)) { return '' }
         return ([IO.File]::ReadAllText($out)).Trim()
@@ -326,7 +345,8 @@ function Install-OpenSSHServer([string]$Root, [string]$Source = 'auto') {
             if ($capability.State -ne 'Installed') {
                 # A stall in Windows Update must not hang the install: DISM runs as a bounded child, and the MSI takes over.
                 $dism = Start-Process "$env:WINDIR\System32\dism.exe" -ArgumentList '/online /add-capability /capabilityname:OpenSSH.Server~~~~0.0.1.0 /norestart /quiet' -PassThru
-                Wait-CrowdProcess $dism 480 'Windows Update (adding the OpenSSH Server capability)' | Out-Null
+                $null = $dism.Handle
+                [void](Wait-CrowdProcess $dism 480 'Windows Update (adding the OpenSSH Server capability)')
                 if ($dism.ExitCode -ne 0) { throw "DISM exited with $($dism.ExitCode)." }
             }
             if (Test-Path (Join-Path $system 'sshd.exe')) { Write-InstallLog 'OpenSSH Server: using the Windows capability.'; return $system }
@@ -432,8 +452,10 @@ function Invoke-MsiExec([string[]]$MsiArgs, [switch]$Retry) {
         try { $owned = $mutex.WaitOne((New-TimeSpan -Minutes 10)) } catch [Threading.AbandonedMutexException] { $owned = $true }
         for ($attempt = 1; ; $attempt++) {
             $process = Start-Process "$env:WINDIR\System32\msiexec.exe" -ArgumentList $MsiArgs -PassThru
-            Wait-CrowdProcess $process 900 'Windows Installer' | Out-Null
+            $null = $process.Handle
+            [void](Wait-CrowdProcessTree $process 900 'Windows Installer')
             # 1618 = another installation is in progress; 0 and 3010 (reboot required) are success.
+            if ($null -eq $process.ExitCode) { throw "Windows Installer ended but its exit code could not be read." }
             if (-not $Retry -or $process.ExitCode -ne 1618 -or $attempt -ge 6) { return $process.ExitCode }
             Start-Sleep -Seconds (10 * $attempt)
         }
@@ -530,7 +552,8 @@ function Enable-Virtualization {
         if ($state -and $state.State -ne 'Enabled') {
             # DISM as a bounded child: a stalled Windows Update must not hold the window open forever.
             $dism = Start-Process "$env:WINDIR\System32\dism.exe" -ArgumentList "/online /enable-feature /featurename:$feature /all /norestart /quiet" -PassThru
-            Wait-CrowdProcess $dism 900 "Windows Update (enabling $feature)" | Out-Null
+            $null = $dism.Handle
+            [void](Wait-CrowdProcess $dism 900 "Windows Update (enabling $feature)")
             if ($dism.ExitCode -ne 0) { Write-InstallLog "WARNING enabling $feature failed (DISM exit $($dism.ExitCode))." }
             elseif (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $restart = $true }
         }
@@ -554,7 +577,8 @@ function Install-Docker {
             Get-DownloadFile "https://desktop.docker.com/win/main/$architecture/Docker%20Desktop%20Installer.exe" $setup
             Assert-Publisher $setup 'O=Docker Inc'
             $process = Start-Process $setup -ArgumentList @('install', '--quiet', '--accept-license', '--backend=wsl-2', '--always-run-service') -PassThru
-            Wait-CrowdProcess $process 2400 'The Docker Desktop installer' | Out-Null
+            $null = $process.Handle
+            [void](Wait-CrowdProcess $process 2400 'The Docker Desktop installer')
             if ($process.ExitCode -notin @(0, 3010)) { throw "Docker Desktop installer failed (exit $($process.ExitCode))." }
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force } }
         if (-not (Test-Path $dockerExe)) { throw 'Docker executable missing after install.' }
@@ -605,7 +629,8 @@ function Install-AnyDesk([string]$Password) {
             Get-DownloadFile 'https://download.anydesk.com/AnyDesk.exe' $setup
             Assert-Publisher $setup 'O=(AnyDesk|philandro) Software GmbH'
             $process = Start-Process $setup -ArgumentList @('--install', ('"' + $directory + '"'), '--start-with-win', '--silent', '--create-desktop-icon', '--update-auto') -PassThru
-            Wait-CrowdProcess $process 600 'The AnyDesk installer' | Out-Null
+            $null = $process.Handle
+            [void](Wait-CrowdProcess $process 600 'The AnyDesk installer')
             if ($process.ExitCode -ne 0) { throw "AnyDesk installer failed (exit $($process.ExitCode))." }
         } finally { if (Test-Path $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue } }
         # The installer process ends before its files are all in place (waiting for all of them is what -Wait did,
@@ -750,7 +775,8 @@ try {
             try {
                 $wingetArgs = 'install --id WireGuard.WireGuard -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity'
                 $wingetProcess = Start-Process 'winget.exe' -ArgumentList $wingetArgs -PassThru
-                Wait-CrowdProcess $wingetProcess 600 'winget' | Out-Null
+                $null = $wingetProcess.Handle
+                [void](Wait-CrowdProcess $wingetProcess 600 'winget')
                 if ($wingetProcess.ExitCode -ne 0) { throw "winget exited with $($wingetProcess.ExitCode)." }
             } catch { Write-InstallLog 'WireGuard winget installation failed; using the signed pinned MSI.' }
             if (-not (Test-Path $wireguard)) {
