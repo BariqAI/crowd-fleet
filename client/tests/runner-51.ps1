@@ -18,8 +18,8 @@ $out = ''
 try { $out = Invoke-Program $psExe @('-NoProfile', '-Command', 'Write-Output ("[" + [Console]::In.ReadLine() + "]")') 'two words' } catch { $out = "THREW $($_.Exception.Message)" }
 Check ($out -ceq '[two words]') "the text passed reaches the program as one line (got: $out)"
 $out = ''
-try { $out = Invoke-Program $psExe @('-NoProfile', '-Command', 'Write-Output ($args -join ",")', 'a', 'b c', 'd') } catch { $out = "THREW $($_.Exception.Message)" }
-Check ($out -ceq 'a,b c,d') "arguments stay separate, one with spaces stays one (got: $out)"
+try { $out = ((Invoke-Program $psExe @('-NoProfile', '-Command', '$args | ForEach-Object { Write-Output ("[" + $_ + "]") }', 'a', 'b c', 'd')) -split "`n") -join '' } catch { $out = "THREW $($_.Exception.Message)" }
+Check ($out -ceq '[a][b c][d]') "arguments stay separate, and one with spaces stays one (got: $out)"
 # The stdin bytes, exactly: a child that prints its stdin as hex.
 $temp = Join-Path $env:TEMP ('runner-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
