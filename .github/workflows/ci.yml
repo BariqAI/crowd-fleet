@@ -19,18 +19,29 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y openssl python3-cryptography
       - run: |
-          for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1; do
+          for f in install.ps1 client/agent.ps1 client/tests/client.tests.ps1 client/tests/chaos.ps1; do
             pwsh -NoProfile -Command "\$e=\$null;\$t=\$null;[System.Management.Automation.Language.Parser]::ParseFile('$f',[ref]\$t,[ref]\$e) > \$null; if(\$e.Count){\$e|ForEach-Object{\$_.Message}; exit 1} else {'PARSE OK  $f'}"
           done
       - run: pwsh -NoProfile -File client/tests/client.tests.ps1
 
   signatures:
-    runs-on: ubuntu-latest
+    # Also on Windows: git there converts line endings in a plain checkout, and a signature over converted bytes
+    # would be rejected by every PC. The signed files are pinned to LF in .gitattributes; this proves it holds.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022]
     needs: [hub, client]
     steps:
       - uses: actions/checkout@v4
-      # Enforced once the first signed release lands; before that this job only warns.
-      - run: |
+      - run: git config --global core.autocrlf false
+      - shell: bash
+        run: |
+          # Treat the checkout as a signing checkout with the most hostile line-ending setting.
+          git config core.autocrlf true
+          git rm -q --cached -r . && git reset -q --hard HEAD
+          echo "line endings after a forced autocrlf=true checkout:"; git ls-files --eol client/agent.ps1 client/config.json install.ps1
           if ls client/*.sig >/dev/null 2>&1; then
             bash scripts/verify-release.sh
           else
@@ -43,6 +54,9 @@ jobs:
     timeout-minutes: 45
     env:
       BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+      # Empty: CI never sends reports to the production inbox. Each job sent 2-3 reports on every install, which
+      # exhausted its daily write quota (1,000) and real installs got HTTP 500 for hours.
+      REPORT: ''
     steps:
       - name: Masked remote password (public logs)
         shell: powershell
@@ -61,7 +75,7 @@ jobs:
         shell: powershell
         run: |
           $PSVersionTable.PSVersion.ToString()
-          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -Name ci-runner -Octet 149 -Base $env:BASE -AllowSshFrom 192.168.77.7
+          Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -AllowSshFrom 192.168.77.7
       - name: Check the installed machine
         shell: powershell
         run: |
@@ -79,7 +93,7 @@ jobs:
           Check ((sc.exe qfailure 'WireGuardTunnel$crowd' | Out-String) -match 'RESTART') 'tunnel restarts on failure'
           foreach ($rule in 'CrowdFleet-SSH-HubOnly', 'CrowdFleet-RDP-HubOnly') { Check ([bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) "firewall rule $rule" }
           Check ((Get-NetFirewallRule -Name CrowdFleet-SSH-LAN | Get-NetFirewallAddressFilter).RemoteAddress -eq '192.168.77.7') 'LAN SSH only from the requested address'
-          Check ($log -match 'Report sent, encrypted' -and $log -notmatch 'WARNING report') 'encrypted report accepted'
+          Check ($log -notmatch 'WARNING report') 'no step logged a warning (reports are off in CI; the report itself is checked next)'
           Check (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count -eq 0) 'firewall on for every profile'
           $task = Get-ScheduledTask -TaskName CrowdFleet-Agent -ErrorAction SilentlyContinue
           Check ($task -and $task.Principal.UserId -eq 'SYSTEM' -and $task.Triggers.Count -eq 2) 'agent task: SYSTEM, startup + hourly'
@@ -98,12 +112,26 @@ jobs:
           Check ($agentLog -match 'OK 6 remote desktop services' -and $agentLog -match 'OK 7 status') 'agent run: remote services and status steps OK'
           Check (Test-Path C:\ProgramData\CrowdFleet\status.json) 'agent wrote status.json'
           if ($failed.Count) { throw "Failed: $($failed -join ', ')" }
+      # The job downloads install.ps1 from the raw URL, so the check's own file needs a checkout.
+      - uses: actions/checkout@v4
+      - name: The program runner on Windows PowerShell 5.1 (exit codes, exact stdin bytes, a hung program is stopped)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/runner-51.ps1
+      - name: The report reader's dependency (the operator's cf-inbox needs Python's cryptography module)
+        shell: pwsh
+        run: python -m pip install --quiet --disable-pip-version-check cryptography
+      - name: The encrypted report on Windows PowerShell 5.1 (built, sealed and posted by the installer's own code, opened with the operator's reader)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File client/tests/report-51.ps1
       - name: Rerun from a file (idempotent, exit code 0)
         shell: powershell
         run: |
           $before = @(Select-String 'cf-device adopt ci-runner' C:\ProgramData\CrowdFleet\install.log).Count
           (New-Object System.Net.WebClient).DownloadFile("$env:BASE/install.ps1", "$env:TEMP\cf.ps1")
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE
+          # A child process drops an empty-string argument (measured on a runner: -ReportUrl "" fails with
+          # "Missing an argument"), so the installer also accepts the word off.
+          $reportArgs = if ($env:REPORT) { @("-ReportUrl", $env:REPORT) } else { @("-ReportUrl", "off") }
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\cf.ps1" -Base $env:BASE @reportArgs
           if ($LASTEXITCODE -ne 0) { throw "rerun exit $LASTEXITCODE" }
           $log = [string](Get-Content C:\ProgramData\CrowdFleet\install.log -Raw -ErrorAction SilentlyContinue)
           if ($log -match 'ERROR') { throw 'rerun logged ERROR' }
@@ -112,3 +140,88 @@ jobs:
           if (@($log -split "`n" | Select-String 'cf-device adopt ci-runner').Count -le $before) { throw 'rerun did not print the adopt line again' }
           if ($last -notmatch 'AnyDesk: ID [0-9]{6,}') { throw 'rerun lost the AnyDesk ID' }
           'PASS rerun clean'
+
+  chaos:
+    # Each job puts a fresh Windows into a worst-case state, then proves the installer still takes full control.
+    needs: [client]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.experimental == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-11-arm, scenario: broken-acl }
+          - { os: windows-2022, scenario: broken-acl }
+          - { os: windows-2025, scenario: broken-acl }
+          - { os: windows-11-arm, scenario: openssh-msi }
+          - { os: windows-2022, scenario: openssh-msi }
+          - { os: windows-2025, scenario: openssh-msi }
+          - { os: windows-2022, scenario: half-install, preinstall: true }
+          - { os: windows-2025, scenario: half-install, preinstall: true }
+          - { os: windows-2022, scenario: offline-anydesk, expectFail: AnyDesk, recover: true }
+          - { os: windows-11-arm, scenario: half-install, preinstall: true }
+          - { os: windows-2022, scenario: localized-admin }
+          - { os: windows-2025, scenario: localized-admin }
+          - { os: windows-2022, scenario: offline-wu }
+          - { os: windows-2025, scenario: offline-wu }
+    env:
+      BASE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+      # Empty: CI never sends reports to the production inbox. Each job sent 2-3 reports on every install, which
+      # exhausted its daily write quota (1,000) and real installs got HTTP 500 for hours.
+      REPORT: ''
+    steps:
+      - uses: actions/checkout@v4
+      - name: Masked remote password (public logs)
+        shell: powershell
+        run: |
+          $pw = [guid]::NewGuid().ToString('N')
+          Write-Output "::add-mask::$pw"
+          New-Item C:\ProgramData\CrowdFleet -ItemType Directory -Force | Out-Null
+          [IO.File]::WriteAllText('C:\ProgramData\CrowdFleet\remote-password.txt', $pw)
+      - name: Pre-install once (for the resume scenario)
+        if: matrix.preinstall
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+      - name: Break the machine
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase break -Scenario ${{ matrix.scenario }}
+      - name: Install exactly as pasted from the setup page (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          # Splat a HASHTABLE: an array splats positionally and '-OpenSSHSource' would land in $Id.
+          $extra = @{ OpenSSHSource = 'auto' }
+          if ('${{ matrix.scenario }}' -eq 'openssh-msi') { $extra.OpenSSHSource = 'msi' }
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker @extra
+      - name: Verify full control
+        shell: pwsh
+        run: |
+          $ef = '${{ matrix.expectFail }}'
+          if ($ef) { pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario '${{ matrix.scenario }}' -ExpectFailLane $ef }
+          else { pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario '${{ matrix.scenario }}' }
+      - name: Recover the blocked dependency and prove a clean rerun
+        if: matrix.recover
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase break -Scenario unblock-anydesk
+      - name: Reinstall after recovery (idempotent, fully clean)
+        if: matrix.recover
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          & ([scriptblock]::Create((New-Object System.Net.WebClient).DownloadString("$env:BASE/install.ps1"))) -ReportUrl $env:REPORT -Name ci-runner -Octet 149 -Base $env:BASE -SkipDocker
+      - name: Verify clean after recovery
+        if: matrix.recover
+        shell: pwsh
+        run: pwsh -NoProfile -File client/tests/chaos.ps1 -Phase verify -Scenario clean
+      - name: Dump install log on failure
+        if: failure()
+        shell: pwsh
+        run: Get-Content C:\ProgramData\CrowdFleet\install.log -ErrorAction SilentlyContinue
